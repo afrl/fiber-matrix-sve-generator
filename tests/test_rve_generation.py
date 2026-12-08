@@ -77,9 +77,14 @@ class TestRVEInitializationAndValidation:
             [0.0, 20.0],
         ]
         rve_l = FiberRVE()
-        rve_l.initialize_polygon_rve(l_poly, num_fibers=4, vf=None, avg_diam=2.0)
+        rve_l.initialize_polygon_rve(l_poly, num_fibers=25, vf=None, avg_diam=1.0)
         assert rve_l.is_inside_rve(np.array([5.0, 15.0])) is True
         assert rve_l.is_inside_rve(np.array([15.0, 15.0])) is False
+        np.random.seed(99)
+        _, l_area = rve_l.place_initial_fibers()
+        assert math.isclose(l_area, 300.0, rel_tol=1e-12)
+        assert len(rve_l.triangulation["triangles"]) == 4
+        assert all(rve_l.is_inside_rve(f.center) for f in rve_l.fibers)
 
     def test_mixed_boundary_types_and_mismatched_periodic_error(self):
         rve = FiberRVE()

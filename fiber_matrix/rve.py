@@ -16,9 +16,9 @@ from .meshing.gmsh_mesher_3d import GmshMesher3D
 from .visualization import plotting
 
 try:
-    from triangle import triangulate
+    import pythoncdt as cdt
 except ImportError:
-    triangulate = None
+    cdt = None
 
 
 class FiberRVE:
@@ -353,26 +353,39 @@ class FiberRVE:
             else []
         )
 
-        points = np.array(self.boundary_points)
+        points = np.asarray(self.boundary_points, dtype=float)
         if len(points) < 3:
             raise ValueError("RVE must have at least 3 boundary points to triangulate.")
 
-        # Triangulate the polygon
-        tri_in = {"vertices": points}
-        tri_in["segments"] = [[i, (i + 1) % len(points)] for i in range(len(points))]
-
-        if triangulate is None:
+        if cdt is None:
             raise ImportError(
-                "The 'triangle' library is required for initial fiber placement. "
-                "Please install it with 'pip install triangle'."
+                "The 'PythonCDT' library is required for initial fiber placement. "
+                "Please install it with 'pip install PythonCDT'."
             )
 
-        self.triangulation = triangulate(tri_in, "p")
+        # Constrained Delaunay triangulation of the RVE boundary polygon
+        n_pts = len(points)
+        cdt_tri = cdt.Triangulation(
+            cdt.VertexInsertionOrder.AS_PROVIDED,
+            cdt.IntersectingConstraintEdges.TRY_RESOLVE,
+            0.0,
+        )
+        cdt_tri.insert_vertices([cdt.V2d(float(p[0]), float(p[1])) for p in points])
+        cdt_tri.insert_edges([cdt.Edge(i, (i + 1) % n_pts) for i in range(n_pts)])
+        cdt_tri.erase_outer_triangles()
+
+        v_arr = cdt_tri.vertices_array()
+        tri_verts = np.column_stack((v_arr["x"], v_arr["y"]))
+        tri_indices = cdt_tri.triangles_array()["vertices"].astype(int)
+        self.triangulation = {
+            "vertices": tri_verts,
+            "triangles": tri_indices,
+        }
 
         if plot_triangulation and plt is not None:
             fig, ax = plt.subplots()
-            x = points[:, 0]
-            y = points[:, 1]
+            x = tri_verts[:, 0]
+            y = tri_verts[:, 1]
             for t in self.triangulation["triangles"]:
                 t_idx = [t[0], t[1], t[2], t[0]]
                 ax.plot(x[t_idx], y[t_idx], "k-", alpha=0.3)
@@ -386,7 +399,7 @@ class FiberRVE:
         areas = []
         total_weighted_centroid = np.array([0.0, 0.0])
         for t in self.triangulation["triangles"]:
-            a, b, c = points[t[0]], points[t[1]], points[t[2]]
+            a, b, c = tri_verts[t[0]], tri_verts[t[1]], tri_verts[t[2]]
             tri_area = get_tri_area(a, b, c)
             tri_centroid = (a + b + c) / 3.0
             total_weighted_centroid += tri_area * tri_centroid
@@ -433,9 +446,9 @@ class FiberRVE:
                     r1, r2 = randvals[i]
                     sqrt_r1 = math.sqrt(r1)
                     random_point = (
-                        (1 - sqrt_r1) * points[t[0]]
-                        + sqrt_r1 * (1 - r2) * points[t[1]]
-                        + sqrt_r1 * r2 * points[t[2]]
+                        (1 - sqrt_r1) * tri_verts[t[0]]
+                        + sqrt_r1 * (1 - r2) * tri_verts[t[1]]
+                        + sqrt_r1 * r2 * tri_verts[t[2]]
                     )
 
                     self.fibers.append(

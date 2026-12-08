@@ -10,6 +10,7 @@ __pycache__/
 
 # Virtual environment
 .venv/
+uv.lock
 
 # Project specific
 frames/

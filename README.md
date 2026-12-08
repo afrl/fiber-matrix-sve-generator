@@ -70,7 +70,7 @@ During `solve_fiber_locations`, overlapping random placements are iteratively re
 
 ### Prerequisites
 
-- Python 3.8+
+- Python 3.10+
 - [GMSH SDK](https://gmsh.info/) (installed via `pip`)
 
 ### Install Dependencies
