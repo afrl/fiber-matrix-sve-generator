@@ -7,6 +7,7 @@ axis-aligned representative volume elements (RVEs) using pure Python and NumPy.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -388,10 +389,29 @@ class BoxDomain3D:
             delta[..., axis] -= dim * np.round(delta[..., axis] / dim)
         return delta
 
-    def get_periodic_shifts(self, include_zero: bool = False) -> List[np.ndarray]:
+    def get_periodic_shifts(
+        self,
+        include_zero: bool = False,
+        max_image: Union[int, Sequence[int]] = 1,
+    ) -> List[np.ndarray]:
         """Return periodic lattice shift vectors across periodic axes."""
+        if isinstance(max_image, (int, np.integer)) and not isinstance(max_image, bool):
+            m_int = int(max_image)
+            if m_int < 0:
+                raise ValueError("max_image must be >= 0.")
+            m_per_axis = (m_int, m_int, m_int)
+        elif isinstance(max_image, Sequence) and not isinstance(max_image, (str, bytes)):
+            if len(max_image) != 3:
+                raise ValueError("max_image sequence must have length 3.")
+            m_per_axis = tuple(int(v) for v in max_image)
+            if any(v < 0 for v in m_per_axis):
+                raise ValueError("max_image entries must be >= 0.")
+        else:
+            raise ValueError("max_image must be a non-negative int or 3-tuple of ints.")
+
         axis_multipliers = [
-            (-1, 0, 1) if self.periodic_axes[a] else (0,) for a in range(3)
+            tuple(range(-m_per_axis[a], m_per_axis[a] + 1)) if self.periodic_axes[a] else (0,)
+            for a in range(3)
         ]
         lx, ly, lz = float(self.dims[0]), float(self.dims[1]), float(self.dims[2])
         shifts: List[np.ndarray] = []
@@ -411,11 +431,14 @@ class BoxDomain3D:
         aabb_max: Union[Sequence[float], np.ndarray],
         margin: float = 0.0,
         include_zero: bool = False,
+        max_image: Optional[Union[int, Sequence[int]]] = 1,
     ) -> List[np.ndarray]:
         """Return periodic shifts whose shifted AABB intersects the expanded box.
 
         A shift ``s`` is retained iff ``[aabb_min + s, aabb_max + s]`` intersects
-        ``[origin - margin, max_corner + margin]``.
+        ``[origin - margin, max_corner + margin]``. When ``max_image`` is ``None``,
+        the exact integer periodic lattice range intersecting the box is computed
+        dynamically (useful for tilted continuous fibers spanning multiple cells).
         """
         a_min = _as_vec3(aabb_min, "aabb_min")
         a_max = _as_vec3(aabb_max, "aabb_max")
@@ -425,8 +448,34 @@ class BoxDomain3D:
         box_min = self.origin - margin_val
         box_max = self.max_corner + margin_val
 
-        relevant: List[np.ndarray] = []
-        for shift in self.get_periodic_shifts(include_zero=include_zero):
+        if max_image is None:
+            lx, ly, lz = float(self.dims[0]), float(self.dims[1]), float(self.dims[2])
+            dims_t = (lx, ly, lz)
+            axis_ranges: List[Sequence[int]] = []
+            for a in range(3):
+                if not self.periodic_axes[a]:
+                    axis_ranges.append((0,))
+                else:
+                    dim_a = dims_t[a]
+                    lo_k = int(math.ceil((float(box_min[a]) - float(a_max[a])) / dim_a))
+                    hi_k = int(math.floor((float(box_max[a]) - float(a_min[a])) / dim_a))
+                    if lo_k > hi_k:
+                        return []
+                    axis_ranges.append(range(lo_k, hi_k + 1))
+
+            relevant: List[np.ndarray] = []
+            for sx in axis_ranges[0]:
+                for sy in axis_ranges[1]:
+                    for sz in axis_ranges[2]:
+                        if not include_zero and sx == 0 and sy == 0 and sz == 0:
+                            continue
+                        shift = np.array([sx * lx, sy * ly, sz * lz], dtype=np.float64)
+                        if np.all(a_max + shift >= box_min) and np.all(a_min + shift <= box_max):
+                            relevant.append(shift)
+            return relevant
+
+        relevant = []
+        for shift in self.get_periodic_shifts(include_zero=include_zero, max_image=max_image):
             if np.all(a_max + shift >= box_min) and np.all(a_min + shift <= box_max):
                 relevant.append(shift)
         return relevant

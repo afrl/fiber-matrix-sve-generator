@@ -32,6 +32,12 @@ class DeformableCylinder3D:
         num_elements: int = 10,
         foundation_stiffness: float = 0.0,
         max_deflection_ratio: Optional[float] = None,
+        continuous: bool = False,
+        waviness_amplitude_1: float = 0.0,
+        waviness_amplitude_2: float = 0.0,
+        waviness_phase_1: float = 0.0,
+        waviness_phase_2: float = 0.0,
+        waviness_harmonics: int = 1,
     ) -> None:
         mid = np.asarray(midpoint, dtype=np.float64)
         if mid.shape != (3,) or not np.all(np.isfinite(mid)):
@@ -43,6 +49,15 @@ class DeformableCylinder3D:
         else:
             ratio_val = None
 
+        amp1 = float(waviness_amplitude_1)
+        amp2 = float(waviness_amplitude_2)
+        ph1 = float(waviness_phase_1)
+        ph2 = float(waviness_phase_2)
+        if not (math.isfinite(amp1) and math.isfinite(amp2) and math.isfinite(ph1) and math.isfinite(ph2)):
+            raise ValueError("Waviness amplitudes and phases must be finite floats.")
+        if isinstance(waviness_harmonics, bool) or not isinstance(waviness_harmonics, (int, np.integer)) or int(waviness_harmonics) < 1:
+            raise ValueError(f"waviness_harmonics must be an integer >= 1, got {waviness_harmonics!r}.")
+
         self.beam: EulerBernoulliBeam3D = EulerBernoulliBeam3D(
             length=length,
             radius=radius,
@@ -53,6 +68,12 @@ class DeformableCylinder3D:
             foundation_stiffness=foundation_stiffness,
         )
 
+        is_cont = bool(continuous)
+        if is_cont and abs(float(self.beam.t[2])) <= 1e-6:
+            raise ValueError(
+                "Continuous (infinite-length) cylinders must have a non-zero z direction component."
+            )
+
         self.index: int = int(index)
         self.midpoint: np.ndarray = mid.copy()
         self.direction: np.ndarray = self.beam.t.copy()
@@ -60,6 +81,12 @@ class DeformableCylinder3D:
         self.radius: float = self.beam.radius
         self.youngs_modulus: float = self.beam.youngs_modulus
         self.max_deflection_ratio: Optional[float] = ratio_val
+        self.continuous: bool = is_cont
+        self.waviness_amplitude_1: float = amp1
+        self.waviness_amplitude_2: float = amp2
+        self.waviness_phase_1: float = ph1
+        self.waviness_phase_2: float = ph2
+        self.waviness_harmonics: int = int(waviness_harmonics)
 
         n_dofs = self.beam.num_dofs
         self.nodal_loads_1: np.ndarray = np.zeros(n_dofs, dtype=np.float64)
@@ -86,6 +113,12 @@ class DeformableCylinder3D:
         num_elements: int = 10,
         foundation_stiffness: float = 0.0,
         max_deflection_ratio: Optional[float] = None,
+        continuous: bool = False,
+        waviness_amplitude_1: float = 0.0,
+        waviness_amplitude_2: float = 0.0,
+        waviness_phase_1: float = 0.0,
+        waviness_phase_2: float = 0.0,
+        waviness_harmonics: int = 1,
     ) -> "DeformableCylinder3D":
         """Construct a cylinder from polar misalignment angle ``theta`` (from +z) and azimuth ``phi``."""
         th = float(theta)
@@ -111,7 +144,73 @@ class DeformableCylinder3D:
             num_elements=num_elements,
             foundation_stiffness=foundation_stiffness,
             max_deflection_ratio=max_deflection_ratio,
+            continuous=continuous,
+            waviness_amplitude_1=waviness_amplitude_1,
+            waviness_amplitude_2=waviness_amplitude_2,
+            waviness_phase_1=waviness_phase_1,
+            waviness_phase_2=waviness_phase_2,
+            waviness_harmonics=waviness_harmonics,
         )
+
+    @property
+    def has_waviness(self) -> bool:
+        """Whether this cylinder has non-zero intrinsic periodic waviness."""
+        return (
+            abs(self.waviness_amplitude_1) > 0.0
+            or abs(self.waviness_amplitude_2) > 0.0
+        )
+
+    def _evaluate_waviness(
+        self, s_arr: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Evaluate stress-free intrinsic periodic waviness ``(v0, w0)`` at ``s_arr``."""
+        omega = 2.0 * math.pi * float(self.waviness_harmonics) / self.length
+        v0 = (
+            self.waviness_amplitude_1 * np.sin(omega * s_arr + self.waviness_phase_1)
+            if self.waviness_amplitude_1 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        w0 = (
+            self.waviness_amplitude_2 * np.sin(omega * s_arr + self.waviness_phase_2)
+            if self.waviness_amplitude_2 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        return v0, w0
+
+    def _evaluate_waviness_slopes(
+        self, s_arr: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Evaluate first derivatives ``(dv0/ds, dw0/ds)`` of intrinsic waviness."""
+        omega = 2.0 * math.pi * float(self.waviness_harmonics) / self.length
+        dv0 = (
+            (self.waviness_amplitude_1 * omega) * np.cos(omega * s_arr + self.waviness_phase_1)
+            if self.waviness_amplitude_1 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        dw0 = (
+            (self.waviness_amplitude_2 * omega) * np.cos(omega * s_arr + self.waviness_phase_2)
+            if self.waviness_amplitude_2 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        return dv0, dw0
+
+    def _evaluate_waviness_second_derivs(
+        self, s_arr: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Evaluate second derivatives ``(d^2v0/ds^2, d^2w0/ds^2)`` of intrinsic waviness."""
+        omega = 2.0 * math.pi * float(self.waviness_harmonics) / self.length
+        omega2 = omega * omega
+        ddv0 = (
+            -(self.waviness_amplitude_1 * omega2) * np.sin(omega * s_arr + self.waviness_phase_1)
+            if self.waviness_amplitude_1 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        ddw0 = (
+            -(self.waviness_amplitude_2 * omega2) * np.sin(omega * s_arr + self.waviness_phase_2)
+            if self.waviness_amplitude_2 != 0.0
+            else np.zeros_like(s_arr)
+        )
+        return ddv0, ddw0
 
     def reset_loads(self) -> None:
         """Clear accumulated nodal loads and deflections."""
@@ -165,6 +264,12 @@ class DeformableCylinder3D:
         )
         axial = (s_arr - 0.5 * self.length)[:, np.newaxis] * self.direction[np.newaxis, :]
         disp = self.beam.evaluate_displacement(self.dofs_1, self.dofs_2, s_arr)
+        if self.has_waviness:
+            v0, w0 = self._evaluate_waviness(s_arr)
+            disp = disp + (
+                v0[:, np.newaxis] * self.beam.e1[np.newaxis, :]
+                + w0[:, np.newaxis] * self.beam.e2[np.newaxis, :]
+            )
         return self.midpoint[np.newaxis, :] + axial + disp
 
     def get_centerline_tangents(
@@ -176,7 +281,121 @@ class DeformableCylinder3D:
             if s_values is None
             else np.atleast_1d(np.asarray(s_values, dtype=np.float64))
         )
-        return self.beam.evaluate_tangent(self.dofs_1, self.dofs_2, s_arr)
+        if not self.has_waviness:
+            return self.beam.evaluate_tangent(self.dofs_1, self.dofs_2, s_arr)
+        dv_e = self.beam.beam_1d.evaluate_slope(self.dofs_1, s_arr)
+        dw_e = self.beam.beam_1d.evaluate_slope(self.dofs_2, s_arr)
+        dv0, dw0 = self._evaluate_waviness_slopes(s_arr)
+        dv = dv_e + dv0
+        dw = dw_e + dw0
+        raw = (
+            self.beam.t[np.newaxis, :]
+            + dv[:, np.newaxis] * self.beam.e1[np.newaxis, :]
+            + dw[:, np.newaxis] * self.beam.e2[np.newaxis, :]
+        )
+        norms = np.linalg.norm(raw, axis=1, keepdims=True)
+        return raw / norms
+
+    def continuation_vector(self) -> np.ndarray:
+        """Return end-to-end vector ``r(L) - r(0)`` (the z-continuation shift for periodic continuous fibers)."""
+        ends = self.get_centerline_points(np.array([0.0, self.length], dtype=np.float64))
+        return ends[1] - ends[0]
+
+    def reference_arc_length(self) -> float:
+        """Stress-free reference centerline arc length over ``s in [0, L]``."""
+        if not self.has_waviness:
+            return float(self.length)
+        s_arr = self._metric_s
+        dv0, dw0 = self._evaluate_waviness_slopes(s_arr)
+        speed0 = np.sqrt(1.0 + dv0 * dv0 + dw0 * dw0)
+        return float(np.trapezoid(speed0, s_arr))
+
+    def arc_length(self) -> float:
+        """Total deformed centerline arc length over ``s in [0, L]``."""
+        if not self.has_waviness and self.max_deflection() <= 1e-14 * self.length:
+            return float(self.length)
+        s_arr = self._metric_s
+        dv = self.beam.beam_1d.evaluate_slope(self.dofs_1, s_arr)
+        dw = self.beam.beam_1d.evaluate_slope(self.dofs_2, s_arr)
+        if self.has_waviness:
+            dv0, dw0 = self._evaluate_waviness_slopes(s_arr)
+            dv = dv + dv0
+            dw = dw + dw0
+        speed = np.sqrt(1.0 + dv * dv + dw * dw)
+        return float(np.trapezoid(speed, s_arr))
+
+    def get_extended_centerline_points_and_tangents(
+        self,
+        pad_length: float,
+        n_samples: int,
+        *,
+        z_periodic: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Sample deformed centerline and unit tangents extended by ``pad_length`` past both ends.
+
+        When ``z_periodic`` is True, points outside ``[0, L]`` use the exact periodic
+        continuation ``r(s mod L) +/- (r(L) - r(0))`` so cross-sections cut on the
+        bottom and top periodic planes are congruent translates. Otherwise, linear
+        tangent extrapolation is used past ``s = 0`` and ``s = L``.
+        """
+        pad = float(pad_length)
+        if not math.isfinite(pad) or pad < 0.0:
+            raise ValueError(f"pad_length must be finite and >= 0, got {pad_length!r}.")
+        n_pts = int(n_samples)
+        if n_pts < 2:
+            raise ValueError(f"n_samples must be >= 2, got {n_samples!r}.")
+
+        if pad == 0.0:
+            s_vals = np.linspace(0.0, self.length, n_pts, dtype=np.float64)
+            return self.get_centerline_points(s_vals), self.get_centerline_tangents(s_vals)
+
+        if z_periodic:
+            # Use an exact integer-aligned grid over [0, L] extended symmetrically by
+            # k_pad steps on each side so s=0 and s=L see identical spline neighborhoods.
+            n_per_period = max(n_pts - 1, 2 * self.beam.num_elements, 24)
+            ds = self.length / float(n_per_period)
+            k_pad = max(4, int(math.ceil(pad / ds)))
+            s_ext = np.arange(-k_pad, n_per_period + k_pad + 1, dtype=np.float64) * ds
+            n_out = s_ext.shape[0]
+            pts = np.empty((n_out, 3), dtype=np.float64)
+            tans = np.empty((n_out, 3), dtype=np.float64)
+            cont_vec = self.continuation_vector()
+            k_shift = np.floor(s_ext / self.length)
+            # Snap exact integer endpoints so s = L evaluates at s = L (not wrapped to 0)
+            at_end = np.isclose(s_ext, self.length, atol=1e-12 * self.length)
+            k_shift = np.where(at_end, 0.0, k_shift)
+            s_wrapped = np.clip(s_ext - k_shift * self.length, 0.0, self.length)
+            pts = (
+                self.get_centerline_points(s_wrapped)
+                + k_shift[:, np.newaxis] * cont_vec[np.newaxis, :]
+            )
+            tans = self.get_centerline_tangents(s_wrapped)
+            return pts, tans
+
+        s_ext = np.linspace(-pad, self.length + pad, n_pts, dtype=np.float64)
+        pts = np.empty((n_pts, 3), dtype=np.float64)
+        tans = np.empty((n_pts, 3), dtype=np.float64)
+
+        mask_lo = s_ext < 0.0
+        mask_hi = s_ext > self.length
+        mask_mid = ~(mask_lo | mask_hi)
+
+        if np.any(mask_mid):
+            pts[mask_mid] = self.get_centerline_points(s_ext[mask_mid])
+            tans[mask_mid] = self.get_centerline_tangents(s_ext[mask_mid])
+
+        ends = self.get_centerline_points(np.array([0.0, self.length], dtype=np.float64))
+        end_tans = self.get_centerline_tangents(np.array([0.0, self.length], dtype=np.float64))
+        if np.any(mask_lo):
+            ds_lo = s_ext[mask_lo]
+            pts[mask_lo] = ends[0][np.newaxis, :] + ds_lo[:, np.newaxis] * end_tans[0][np.newaxis, :]
+            tans[mask_lo] = end_tans[0][np.newaxis, :]
+        if np.any(mask_hi):
+            ds_hi = s_ext[mask_hi] - self.length
+            pts[mask_hi] = ends[1][np.newaxis, :] + ds_hi[:, np.newaxis] * end_tans[1][np.newaxis, :]
+            tans[mask_hi] = end_tans[1][np.newaxis, :]
+
+        return pts, tans
 
     def chordal_sagitta_pad(self, s_polyline: np.ndarray) -> float:
         """Compute max midpoint deviation between polyline chords and exact Hermite curve."""
@@ -218,7 +437,32 @@ class DeformableCylinder3D:
 
     def max_curvature(self) -> float:
         """Maximum centerline bending curvature along the cylinder."""
-        kappa = self.beam.evaluate_curvature(self.dofs_1, self.dofs_2, self._metric_s)
+        if not self.has_waviness:
+            kappa = self.beam.evaluate_curvature(self.dofs_1, self.dofs_2, self._metric_s)
+            return float(np.max(kappa))
+        s_arr = self._metric_s
+        dv = self.beam.beam_1d.evaluate_slope(self.dofs_1, s_arr)
+        dw = self.beam.beam_1d.evaluate_slope(self.dofs_2, s_arr)
+        ddv = self.beam.beam_1d.evaluate_curvature(self.dofs_1, s_arr)
+        ddw = self.beam.beam_1d.evaluate_curvature(self.dofs_2, s_arr)
+        dv0, dw0 = self._evaluate_waviness_slopes(s_arr)
+        ddv0, ddw0 = self._evaluate_waviness_second_derivs(s_arr)
+        dv_tot = dv + dv0
+        dw_tot = dw + dw0
+        ddv_tot = ddv + ddv0
+        ddw_tot = ddw + ddw0
+        r1 = (
+            self.beam.t[np.newaxis, :]
+            + dv_tot[:, np.newaxis] * self.beam.e1[np.newaxis, :]
+            + dw_tot[:, np.newaxis] * self.beam.e2[np.newaxis, :]
+        )
+        r2 = (
+            ddv_tot[:, np.newaxis] * self.beam.e1[np.newaxis, :]
+            + ddw_tot[:, np.newaxis] * self.beam.e2[np.newaxis, :]
+        )
+        cross = np.cross(r1, r2)
+        speed = np.linalg.norm(r1, axis=1)
+        kappa = np.linalg.norm(cross, axis=1) / np.maximum(speed**3, 1e-30)
         return float(np.max(kappa))
 
     def bending_energy(self) -> float:

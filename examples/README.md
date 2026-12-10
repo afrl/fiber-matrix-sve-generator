@@ -44,11 +44,12 @@ and watertight closed irregular NURBS particles):
 ```bash
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/deformable_cylinders_periodic_3d.py
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/deformable_cylinders_bending_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/continuous_cylinders_3d.py
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_periodic_3d.py
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_mixed_3d.py
 ```
 
-To regenerate all 7 3D gallery figures and relaxation GIFs displayed in the root
+To regenerate all 8 3D gallery figures and relaxation GIFs displayed in the root
 `README.md` (`docs/assets/gallery/`):
 
 ```bash
@@ -257,6 +258,7 @@ MESH_NAME = "periodic_square_rve_3d_h05"
 
 The extruded 3D examples (`periodic_square_rve_3d*.py`) generate periodic square
 RVEs extruded along the z direction, while the native 3D examples
-(`deformable_cylinders_*_3d.py` and `nurbs_particles_*_3d.py`) build full 3D
-box RVEs with curved cylinders or closed irregular NURBS particles and
-conforming tetrahedral volume meshes.
+(`deformable_cylinders_*_3d.py`, `continuous_cylinders_3d.py`, and
+`nurbs_particles_*_3d.py`) build full 3D box RVEs with finite or continuous
+curved cylinders or closed irregular NURBS particles and conforming tetrahedral
+volume meshes.

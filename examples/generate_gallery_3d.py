@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, REPO_ROOT.as_posix())
 
 from examples import (
+    continuous_cylinders_3d,
     deformable_cylinders_bending_3d,
     deformable_cylinders_periodic_3d,
     nurbs_particles_mixed_3d,
@@ -110,6 +111,12 @@ def _render_cylinder_card(
     ax_geo = fig.add_subplot(gs[0, 0], projection="3d")
     ax_mesh = fig.add_subplot(gs[0, 1], projection="3d")
 
+    any_wavy = any(c.has_waviness for c in rve.cylinders)
+    misalign_text = (
+        f"RMS misalignment={result.mean_rms_tangent_misalignment_deg:.1f}°"
+        if any_wavy
+        else f"mean misalignment={result.mean_misalignment_deg:.1f}°"
+    )
     draw_cylinders_3d(
         rve.cylinders,
         rve.domain,
@@ -127,7 +134,7 @@ def _render_cylinder_card(
         show_colorbar=True,
         title=(
             f"3D Microstructure ({len(rve.cylinders)} fibers, solved in {result.iterations} iters)\n"
-            f"max defl={result.max_deflection:.2f} | mean misalignment={result.mean_misalignment_deg:.1f}°"
+            f"max defl={result.max_deflection:.2f} | {misalign_text}"
         ),
     )
     ax_geo.title.set_fontsize(9.8)
@@ -536,6 +543,43 @@ def main() -> None:
             out_path=c2_png,
         )
         print(f"  Saved {c2_png.relative_to(REPO_ROOT)}")
+
+        # 2b. 3D Continuous (Infinite-Length) Periodic Wavy Deformable Cylinders
+        print("[3/5] Building 3D continuous (infinite-length) periodic wavy deformable cylinders...")
+        rve_c3 = continuous_cylinders_3d.build_rve()
+        res_c3 = rve_c3.solve(**continuous_cylinders_3d.SOLVE_KWARGS)
+        vrep_c3 = verify_cylinder_packing(
+            rve_c3.cylinders,
+            rve_c3.domain,
+            min_gap=continuous_cylinders_3d.SOLVE_KWARGS["min_spacing_ratio"] * 1.8,
+        )
+        assert res_c3.converged and vrep_c3.passed, f"Continuous case failed: {res_c3}, {vrep_c3}"
+
+        mres_c3 = rve_c3.create_mesh(
+            mesh_name=os.path.join(tmpdir, "cylinders_continuous"),
+            **continuous_cylinders_3d.MESH_KWARGS,
+        )
+        qual_c3 = verify_3d_volume_mesh(mres_c3.msh_path, rve_c3.domain, check_periodicity=True)
+        assert qual_c3.passed, f"Continuous mesh failed: {qual_c3}"
+        mdata_c3 = load_3d_mesh_for_plotting(mres_c3.msh_path)
+
+        c3_png = gallery_dir / "cylinders_3d_continuous.png"
+        _render_cylinder_card(
+            rve=rve_c3,
+            result=res_c3,
+            mesh_data=mdata_c3,
+            quality=qual_c3,
+            title="3D Continuous (Infinite-Length) Wavy Deformable Cylinders",
+            subtitle="3-axis periodic continuous fiber composite spanning full RVE thickness (VF = 24%, 8 fibers)",
+            color_by="deflection",
+            cmap="plasma",
+            show_centerlines=True,
+            inclusion_color="#0284c7",
+            elev=22.0,
+            azim=-52.0,
+            out_path=c3_png,
+        )
+        print(f"  Saved {c3_png.relative_to(REPO_ROOT)}")
 
         # 3. 3D Periodic Closed Irregular NURBS Particles + NURBS Relaxation GIF
         print("[3/4] Building 3D periodic irregular NURBS particles + relaxation GIF...")

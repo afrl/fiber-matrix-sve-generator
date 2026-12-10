@@ -199,6 +199,57 @@ def _project_out_normals(vec: np.ndarray, normals: List[np.ndarray]) -> np.ndarr
     return out
 
 
+def _compute_cylinder_periodic_shifts(
+    cyl_list: Sequence[DeformableCylinder3D],
+    domain: BoxDomain3D,
+) -> List[np.ndarray]:
+    """Compute periodic shift lattice covering all cylinders (including multi-cell continuous wraps)."""
+    has_cont = any(c.continuous for c in cyl_list)
+    if not has_cont:
+        return domain.get_periodic_shifts(include_zero=True)
+
+    max_img = [1, 1, 1]
+    for a in range(3):
+        if not domain.periodic_axes[a]:
+            max_img[a] = 0
+        elif a in (0, 1):
+            max_span = 0.0
+            for c in cyl_list:
+                a_min, a_max = c.get_aabb()
+                span = float(a_max[a] - a_min[a])
+                if span > max_span:
+                    max_span = span
+            need = max(1, int(math.ceil(max_span / float(domain.dims[a]))) + 1)
+            max_img[a] = min(need, 6)
+        else:
+            max_img[a] = 1
+    return domain.get_periodic_shifts(include_zero=True, max_image=tuple(max_img))
+
+
+def _self_excluded_shift_mask(
+    cyl: DeformableCylinder3D,
+    shifts_arr: np.ndarray,
+    shift_is_zero: np.ndarray,
+    domain: BoxDomain3D,
+) -> np.ndarray:
+    """Boolean mask of shifts that represent ``cyl`` itself or its own z-continuation."""
+    excl = shift_is_zero.copy()
+    if not (cyl.continuous and domain.periodic_axes[2]):
+        return excl
+    lz = float(domain.dims[2])
+    if lz <= 0.0:
+        return excl
+    cont_vec = cyl.continuation_vector()
+    tol = 1e-4 * max(float(np.min(domain.dims)), cyl.radius)
+    kz = np.rint(shifts_arr[:, 2] / lz)
+    nonzero_z = np.abs(kz) >= 0.5
+    if np.any(nonzero_z):
+        expected = kz[:, np.newaxis] * cont_vec[np.newaxis, :]
+        dist = np.linalg.norm(shifts_arr - expected, axis=1)
+        excl = excl | (nonzero_z & (dist <= tol))
+    return excl
+
+
 @dataclass
 class CylinderPackingResult:
     """Summary and outputs of a 3D deformable cylinder packing solve."""
@@ -327,10 +378,12 @@ class DeformableCylinderPackingSolver3D:
 
         # Ensure initial beam solutions are consistent with current loads and midpoints wrapped.
         for c in cyl_list:
+            if c.continuous:
+                c.midpoint[2] = float(domain.center[2])
             c.midpoint = domain.wrap_point(c.midpoint)
             c.solve_beam()
 
-        periodic_shifts = domain.get_periodic_shifts(include_zero=True)
+        periodic_shifts = _compute_cylinder_periodic_shifts(cyl_list, domain)
         shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
         shift_eps = 1e-12 * float(np.min(domain.dims))
         shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < shift_eps
@@ -419,7 +472,10 @@ class DeformableCylinderPackingSolver3D:
                         (shifted_max_j + broad_margin) >= min_i[np.newaxis, :], axis=1
                     )
                     if is_self:
-                        cand_mask = cand_mask & (~shift_is_zero)
+                        self_excl = _self_excluded_shift_mask(
+                            ci, shifts_arr, shift_is_zero, domain
+                        )
+                        cand_mask = cand_mask & (~self_excl)
                     cand_indices = np.nonzero(cand_mask)[0]
 
                     for s_idx in cand_indices:
@@ -528,6 +584,9 @@ class DeformableCylinderPackingSolver3D:
 
                 for b in non_periodic_boundaries:
                     if b.name in snapped_faces[i]:
+                        continue
+                    # Continuous (infinite-length) cylinders pass through bottom/top faces.
+                    if c.continuous and b.axis == 2:
                         continue
                     sd = b.get_signed_distance(pts)
                     tn = tans @ b.inward_normal
@@ -687,6 +746,15 @@ class DeformableCylinderPackingSolver3D:
                     self._enforce_snapped_plane_loads(c, snapped_normals[i])
                 else:
                     shift_i = rigid_shifts[i]
+
+                if c.continuous and abs(float(shift_i[2])) > 0.0:
+                    # Keep continuous cylinder midpoints pinned at z = domain.center[2]
+                    # while preserving full transverse separation perpendicular to direction.
+                    shift_i = shift_i - (float(shift_i[2]) / float(c.direction[2])) * c.direction
+                    shift_i[2] = 0.0
+                    if snapped_normals[i]:
+                        shift_i = _project_out_normals(shift_i, snapped_normals[i])
+                        shift_i[2] = 0.0
 
                 if np.any(shift_i != 0.0):
                     # Per-cylinder adaptive-restart momentum: accelerate consistent descent
@@ -870,7 +938,9 @@ class DeformableCylinderPackingSolver3D:
         misaligns = [c.effective_misalignment_angle() for c in cyl_list]
         rms_tans = [c.rms_tangent_misalignment_deg() for c in cyl_list]
         bend_angs = [c.max_bending_angle_deg() for c in cyl_list]
-        total_fiber_vol = sum(math.pi * (c.radius**2) * c.length for c in cyl_list)
+        total_fiber_vol = sum(
+            math.pi * (c.radius**2) * c.reference_arc_length() for c in cyl_list
+        )
 
         return CylinderPackingResult(
             converged=converged,
@@ -915,15 +985,17 @@ class DeformableCylinderRVE3D:
         misalignment_std_deg: float = 0.0,
         max_misalignment_deg: float = 30.0,
         youngs_modulus: float = 1.0,
-        end_condition: BeamEndCondition = BeamEndCondition.SIMPLY_SUPPORTED,
+        end_condition: Optional[BeamEndCondition] = None,
         num_elements: int = 10,
         foundation_stiffness: float = 0.0,
         radii: Optional[Sequence[float]] = None,
         initial_midpoints: Optional[Sequence[Sequence[float]]] = None,
         initial_orientations: Optional[Sequence[Sequence[float]]] = None,
         seed: Optional[int] = None,
+        continuous: bool = False,
+        waviness_harmonics: int = 1,
     ) -> "DeformableCylinderRVE3D":
-        """Initialize a 3D box RVE of deformable cylinders with validated geometry."""
+        """Initialize a 3D box RVE of finite (chopped) or infinite-length (continuous) deformable cylinders."""
         if isinstance(num_fibers, bool) or not isinstance(num_fibers, (int, np.integer)) or num_fibers < 1:
             raise ValueError(f"num_fibers must be an integer >= 1, got {num_fibers!r}.")
         n_fib = int(num_fibers)
@@ -940,16 +1012,31 @@ class DeformableCylinderRVE3D:
         if not math.isfinite(d_std) or d_std < 0.0:
             raise ValueError(f"diam_std_dev must be finite and >= 0, got {diam_std_dev!r}.")
 
-        rho = float(fiber_length_ratio)
-        if not math.isfinite(rho) or not (0.0 < rho < 1.0):
-            raise ValueError(f"fiber_length_ratio must be finite in (0, 1), got {fiber_length_ratio!r}.")
+        if isinstance(waviness_harmonics, bool) or not isinstance(waviness_harmonics, (int, np.integer)) or int(waviness_harmonics) < 1:
+            raise ValueError(f"waviness_harmonics must be an integer >= 1, got {waviness_harmonics!r}.")
+        wave_harm = int(waviness_harmonics)
 
+        is_continuous = bool(continuous)
         if fiber_length is not None:
-            fl_val = float(fiber_length)
-            if not math.isfinite(fl_val) or fl_val <= 0.0:
-                raise ValueError(f"fiber_length must be finite and > 0, got {fiber_length!r}.")
+            fl_raw = float(fiber_length)
+            if math.isinf(fl_raw) and fl_raw > 0.0:
+                is_continuous = True
+                fl_val: Optional[float] = None
+            elif is_continuous:
+                raise ValueError(
+                    "Cannot specify a finite fiber_length when continuous=True; "
+                    "pass fiber_length=None or math.inf."
+                )
+            elif not math.isfinite(fl_raw) or fl_raw <= 0.0:
+                raise ValueError(f"fiber_length must be finite and > 0 (or math.inf), got {fiber_length!r}.")
+            else:
+                fl_val = fl_raw
         else:
             fl_val = None
+
+        rho = float(fiber_length_ratio)
+        if not is_continuous and (not math.isfinite(rho) or not (0.0 < rho < 1.0)):
+            raise ValueError(f"fiber_length_ratio must be finite in (0, 1), got {fiber_length_ratio!r}.")
 
         ar = np.asarray(aspect_ratios, dtype=np.float64)
         if ar.shape != (3,) or not np.all(np.isfinite(ar)) or not np.all(ar > 0.0):
@@ -961,6 +1048,14 @@ class DeformableCylinderRVE3D:
             raise ValueError("misalignment_std_deg must be finite and >= 0.")
         if not math.isfinite(max_mis) or not (0.0 <= max_mis < 90.0):
             raise ValueError("max_misalignment_deg must be finite in [0, 90).")
+
+        face_btypes = BoxDomain3D._resolve_boundary_types(boundary_type)
+        z_periodic = face_btypes[4] is BoundaryType.PERIODIC
+        resolved_end_condition = (
+            (BeamEndCondition.PERIODIC if (is_continuous and z_periodic) else BeamEndCondition.SIMPLY_SUPPORTED)
+            if end_condition is None
+            else end_condition
+        )
 
         rng = np.random.default_rng(seed)
 
@@ -981,8 +1076,15 @@ class DeformableCylinderRVE3D:
                 diams[k] = d_val
             radii_arr = 0.5 * diams
 
-        # 2. Orientations
+        # 2. Orientations (and periodic waviness for z-periodic continuous fibers)
         directions = np.empty((n_fib, 3), dtype=np.float64)
+        wave_slopes = np.zeros(n_fib, dtype=np.float64)
+        wave_phis = np.zeros(n_fib, dtype=np.float64)
+        wave_phases = np.zeros(n_fib, dtype=np.float64)
+        use_periodic_waviness = (
+            is_continuous and z_periodic and initial_orientations is None and mis_std > 0.0
+        )
+
         if initial_orientations is not None:
             if len(initial_orientations) != n_fib:
                 raise ValueError("initial_orientations must have length num_fibers.")
@@ -990,18 +1092,45 @@ class DeformableCylinderRVE3D:
                 arr_o = np.asarray(orient, dtype=np.float64)
                 if arr_o.shape == (2,):
                     th, ph = float(arr_o[0]), float(arr_o[1])
-                    directions[k] = [
-                        math.sin(th) * math.cos(ph),
-                        math.sin(th) * math.sin(ph),
-                        math.cos(th),
-                    ]
+                    vec_o = np.array(
+                        [
+                            math.sin(th) * math.cos(ph),
+                            math.sin(th) * math.sin(ph),
+                            math.cos(th),
+                        ],
+                        dtype=np.float64,
+                    )
                 elif arr_o.shape == (3,):
                     nrm = float(np.linalg.norm(arr_o))
                     if nrm <= 0.0 or not np.all(np.isfinite(arr_o)):
                         raise ValueError("Orientation direction vectors must be finite and non-zero.")
-                    directions[k] = arr_o / nrm
+                    vec_o = arr_o / nrm
                 else:
                     raise ValueError("Each orientation must be (theta, phi) or a 3D vector.")
+                if is_continuous:
+                    if abs(float(vec_o[2])) <= 1e-6:
+                        raise ValueError(
+                            "Continuous cylinders must have a non-zero z direction component."
+                        )
+                    if vec_o[2] < 0.0:
+                        vec_o = -vec_o
+                directions[k] = vec_o
+        elif use_periodic_waviness:
+            directions[:, 0] = 0.0
+            directions[:, 1] = 0.0
+            directions[:, 2] = 1.0
+            cap_deg = min(max_mis, 45.0)
+            for k in range(n_fib):
+                if cap_deg == 0.0:
+                    th_rms_deg = 0.0
+                else:
+                    th_rms_deg = abs(float(rng.normal(0.0, mis_std)))
+                    while th_rms_deg > cap_deg:
+                        th_rms_deg = abs(float(rng.normal(0.0, mis_std)))
+                th_peak_rad = math.radians(min(th_rms_deg * math.sqrt(2.0), 50.0))
+                wave_slopes[k] = math.tan(th_peak_rad)
+                wave_phis[k] = float(rng.uniform(0.0, 2.0 * math.pi))
+                wave_phases[k] = float(rng.uniform(0.0, 2.0 * math.pi))
         elif mis_std == 0.0:
             directions[:, 0] = 0.0
             directions[:, 1] = 0.0
@@ -1022,71 +1151,161 @@ class DeformableCylinderRVE3D:
                     math.cos(th),
                 ]
 
-        # 3. Resolve box_dims and fiber_length using exact non-circular volume-fraction formulas.
-        sum_area = float(np.sum(np.pi * (radii_arr**2)))
+        # 3. Resolve box_dims and per-fiber lengths using exact volume-fraction formulas.
         ax, ay, az = float(ar[0]), float(ar[1]), float(ar[2])
-
-        if box_dims is None:
-            if fl_val is None:
-                scale = math.sqrt((rho * sum_area) / (vf_val * ax * ay))
-                resolved_dims = (scale * ax, scale * ay, scale * az)
-                resolved_length = rho * resolved_dims[2]
+        if is_continuous:
+            if use_periodic_waviness:
+                u_quad = np.linspace(0.0, 2.0 * math.pi, 65, dtype=np.float64)
+                length_factors = np.array(
+                    [
+                        float(
+                            np.trapezoid(
+                                np.sqrt(1.0 + (wave_slopes[k] * np.cos(u_quad)) ** 2),
+                                u_quad,
+                            )
+                            / (2.0 * math.pi)
+                        )
+                        for k in range(n_fib)
+                    ],
+                    dtype=np.float64,
+                )
             else:
-                v_box = (sum_area * fl_val) / vf_val
-                scale = (v_box / (ax * ay * az)) ** (1.0 / 3.0)
+                length_factors = 1.0 / np.abs(directions[:, 2])
+
+            effective_area = float(np.sum(np.pi * (radii_arr**2) * length_factors))
+            if box_dims is None:
+                scale = math.sqrt(effective_area / (vf_val * ax * ay))
                 resolved_dims = (scale * ax, scale * ay, scale * az)
-                resolved_length = fl_val
+            else:
+                resolved_dims_arr = np.asarray(box_dims, dtype=np.float64)
+                if (
+                    resolved_dims_arr.shape != (3,)
+                    or not np.all(np.isfinite(resolved_dims_arr))
+                    or not np.all(resolved_dims_arr > 0.0)
+                ):
+                    raise ValueError("box_dims must contain 3 strictly positive finite values.")
+                resolved_dims = (
+                    float(resolved_dims_arr[0]),
+                    float(resolved_dims_arr[1]),
+                    float(resolved_dims_arr[2]),
+                )
+            domain = BoxDomain3D(resolved_dims, boundary_type=boundary_type)
+            lz = float(domain.dims[2])
+            fiber_lengths = lz / np.abs(directions[:, 2])
+
+            # Validate z-periodicity commensurability for explicit tilted continuous fibers
+            if z_periodic and initial_orientations is not None:
+                lx, ly = float(domain.dims[0]), float(domain.dims[1])
+                comm_tol = 1e-6 * max(lx, ly, lz)
+                for k in range(n_fib):
+                    dx = lz * float(directions[k, 0] / directions[k, 2])
+                    dy = lz * float(directions[k, 1] / directions[k, 2])
+                    err_x = (
+                        abs(dx - lx * round(dx / lx))
+                        if domain.periodic_axes[0]
+                        else abs(dx)
+                    )
+                    err_y = (
+                        abs(dy - ly * round(dy / ly))
+                        if domain.periodic_axes[1]
+                        else abs(dy)
+                    )
+                    if err_x > comm_tol or err_y > comm_tol:
+                        raise ValueError(
+                            "Straight tilted continuous cylinders with non-commensurate "
+                            "orientations cannot be periodic along z; set bottom/top "
+                            "boundaries to BoundaryType.FINITE or use misalignment_std_deg "
+                            "with PERIODIC z-boundaries for periodic wavy continuous fibers."
+                        )
+
+            # Resolve physical waviness amplitudes (clamped to keep tube curvature safe)
+            wave_amp1 = np.zeros(n_fib, dtype=np.float64)
+            wave_amp2 = np.zeros(n_fib, dtype=np.float64)
+            if use_periodic_waviness:
+                omega = 2.0 * math.pi * float(wave_harm) / lz
+                for k in range(n_fib):
+                    amp_k = wave_slopes[k] / omega
+                    max_safe_amp = 0.40 / (omega * omega * float(radii_arr[k]))
+                    amp_k = min(amp_k, max_safe_amp)
+                    wave_amp1[k] = amp_k * math.cos(wave_phis[k])
+                    wave_amp2[k] = amp_k * math.sin(wave_phis[k])
         else:
-            resolved_dims_arr = np.asarray(box_dims, dtype=np.float64)
-            if (
-                resolved_dims_arr.shape != (3,)
-                or not np.all(np.isfinite(resolved_dims_arr))
-                or not np.all(resolved_dims_arr > 0.0)
-            ):
-                raise ValueError("box_dims must contain 3 strictly positive finite values.")
-            resolved_dims = (
-                float(resolved_dims_arr[0]),
-                float(resolved_dims_arr[1]),
-                float(resolved_dims_arr[2]),
-            )
-            resolved_length = fl_val if fl_val is not None else (rho * resolved_dims[2])
-
-        domain = BoxDomain3D(resolved_dims, boundary_type=boundary_type)
-
-        # 4. Validate geometric fit against Lz for the chosen z-boundary types.
-        lz = float(domain.dims[2])
-        b_bot = domain.face_map["bottom"].type
-        b_top = domain.face_map["top"].type
-        for k in range(n_fib):
-            cos_t = abs(float(directions[k, 2]))
-            sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
-            r_k = float(radii_arr[k])
-            if b_bot is BoundaryType.PERIODIC:
-                if resolved_length * cos_t + 2.0 * r_k >= lz:
-                    raise ValueError(
-                        f"Fiber length {resolved_length} with radius {r_k} cannot clear "
-                        f"self-periodic image in periodic Lz={lz}."
-                    )
+            sum_area = float(np.sum(np.pi * (radii_arr**2)))
+            if box_dims is None:
+                if fl_val is None:
+                    scale = math.sqrt((rho * sum_area) / (vf_val * ax * ay))
+                    resolved_dims = (scale * ax, scale * ay, scale * az)
+                    resolved_length = rho * resolved_dims[2]
+                else:
+                    v_box = (sum_area * fl_val) / vf_val
+                    scale = (v_box / (ax * ay * az)) ** (1.0 / 3.0)
+                    resolved_dims = (scale * ax, scale * ay, scale * az)
+                    resolved_length = fl_val
             else:
-                if resolved_length * cos_t + 2.0 * r_k * sin_t >= lz:
-                    raise ValueError(
-                        f"Fiber length {resolved_length} with radius {r_k} does not fit "
-                        f"inside non-periodic Lz={lz} ({b_bot.name}/{b_top.name})."
-                    )
+                resolved_dims_arr = np.asarray(box_dims, dtype=np.float64)
+                if (
+                    resolved_dims_arr.shape != (3,)
+                    or not np.all(np.isfinite(resolved_dims_arr))
+                    or not np.all(resolved_dims_arr > 0.0)
+                ):
+                    raise ValueError("box_dims must contain 3 strictly positive finite values.")
+                resolved_dims = (
+                    float(resolved_dims_arr[0]),
+                    float(resolved_dims_arr[1]),
+                    float(resolved_dims_arr[2]),
+                )
+                resolved_length = fl_val if fl_val is not None else (rho * resolved_dims[2])
+
+            domain = BoxDomain3D(resolved_dims, boundary_type=boundary_type)
+            fiber_lengths = np.full(n_fib, resolved_length, dtype=np.float64)
+            wave_amp1 = np.zeros(n_fib, dtype=np.float64)
+            wave_amp2 = np.zeros(n_fib, dtype=np.float64)
+
+            # 4. Validate geometric fit against Lz for finite cylinders.
+            lz = float(domain.dims[2])
+            b_bot = domain.face_map["bottom"].type
+            b_top = domain.face_map["top"].type
+            for k in range(n_fib):
+                cos_t = abs(float(directions[k, 2]))
+                sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+                r_k = float(radii_arr[k])
+                if b_bot is BoundaryType.PERIODIC:
+                    if resolved_length * cos_t + 2.0 * r_k >= lz:
+                        raise ValueError(
+                            f"Fiber length {resolved_length} with radius {r_k} cannot clear "
+                            f"self-periodic image in periodic Lz={lz}."
+                        )
+                else:
+                    if resolved_length * cos_t + 2.0 * r_k * sin_t >= lz:
+                        raise ValueError(
+                            f"Fiber length {resolved_length} with radius {r_k} does not fit "
+                            f"inside non-periodic Lz={lz} ({b_bot.name}/{b_top.name})."
+                        )
 
         # 5. Initial midpoints.
         if initial_midpoints is not None:
-            mids = np.asarray(initial_midpoints, dtype=np.float64)
+            mids = np.asarray(initial_midpoints, dtype=np.float64).copy()
             if mids.shape != (n_fib, 3) or not np.all(np.isfinite(mids)):
                 raise ValueError("initial_midpoints must have shape (num_fibers, 3) with finite values.")
+            if is_continuous:
+                z_mid = float(domain.center[2])
+                for k in range(n_fib):
+                    dz = z_mid - float(mids[k, 2])
+                    if dz != 0.0:
+                        mids[k] = mids[k] + (dz / float(directions[k, 2])) * directions[k]
+                        mids[k, 2] = z_mid
         else:
             mids = np.empty((n_fib, 3), dtype=np.float64)
             aligned_mode = mis_std == 0.0 and initial_orientations is None
             for k in range(n_fib):
                 r_k = float(radii_arr[k])
                 d_k = directions[k]
+                len_k = float(fiber_lengths[k])
+                wave_r_k = math.hypot(float(wave_amp1[k]), float(wave_amp2[k]))
                 for axis in range(3):
-                    if domain.periodic_axes[axis]:
+                    if is_continuous and axis == 2:
+                        mids[k, axis] = float(domain.center[2])
+                    elif domain.periodic_axes[axis]:
                         if axis == 2 and aligned_mode:
                             mids[k, axis] = float(domain.center[axis])
                         else:
@@ -1099,7 +1318,7 @@ class DeformableCylinderRVE3D:
                         else:
                             comp = abs(float(d_k[axis]))
                             sin_a = math.sqrt(max(0.0, 1.0 - comp * comp))
-                            half_span = 0.5 * resolved_length * comp + r_k * sin_a
+                            half_span = 0.5 * len_k * comp + r_k * sin_a + wave_r_k
                             b_min = domain.boundaries[2 * axis]
                             b_max = domain.boundaries[2 * axis + 1]
                             pad_lo = 0.05 * r_k if b_min.type is BoundaryType.SYMMETRIC else 0.0
@@ -1116,12 +1335,18 @@ class DeformableCylinderRVE3D:
                 index=k,
                 midpoint=mids[k],
                 direction=directions[k],
-                length=resolved_length,
+                length=float(fiber_lengths[k]),
                 radius=float(radii_arr[k]),
                 youngs_modulus=youngs_modulus,
-                end_condition=end_condition,
+                end_condition=resolved_end_condition,
                 num_elements=num_elements,
                 foundation_stiffness=foundation_stiffness,
+                continuous=is_continuous,
+                waviness_amplitude_1=float(wave_amp1[k]),
+                waviness_amplitude_2=float(wave_amp2[k]),
+                waviness_phase_1=float(wave_phases[k]),
+                waviness_phase_2=float(wave_phases[k]),
+                waviness_harmonics=wave_harm,
             )
             for k in range(n_fib)
         ]
@@ -1306,6 +1531,21 @@ def verify_cylinder_packing(
         for b in domain.boundaries:
             if b.type is BoundaryType.PERIODIC:
                 continue
+            if c.continuous and b.axis == 2:
+                # Continuous cylinders pass through bottom/top faces rather than bouncing off them.
+                snapped_map[(i, b.name)] = False
+                sym_min_margin[(i, b.name)] = 0.0
+                z_lo = float(np.min(pts[:, 2]))
+                z_hi = float(np.max(pts[:, 2]))
+                if b.name == "bottom":
+                    viol = max(0.0, z_lo - float(domain.origin[2]))
+                else:
+                    viol = max(0.0, float(domain.max_corner[2]) - z_hi)
+                if viol > max_bviol:
+                    max_bviol = viol
+                if viol > eff_tol:
+                    boundary_violations.append((c.index, b.name))
+                continue
             sd_cl = b.get_signed_distance(pts)
             tn = tans @ b.inward_normal
             r_eff = c.radius * np.sqrt(np.maximum(0.0, 1.0 - tn * tn))
@@ -1337,7 +1577,7 @@ def verify_cylinder_packing(
                         boundary_violations.append((c.index, b.name))
 
     # 2. Check pairwise clearance across all periodic shifts (including self-periodic i == j, shift != 0).
-    periodic_shifts = domain.get_periodic_shifts(include_zero=True)
+    periodic_shifts = _compute_cylinder_periodic_shifts(cyl_list, domain)
     shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
     shift_eps = 1e-12 * float(np.min(domain.dims))
     shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < shift_eps
@@ -1369,7 +1609,10 @@ def verify_cylinder_packing(
             aabb_dists = np.linalg.norm(gap_vec, axis=1)
             cand_mask = (aabb_dists <= min_gap + eff_tol) | (aabb_dists < min_clearance)
             if is_self:
-                cand_mask = cand_mask & (~shift_is_zero)
+                self_excl = _self_excluded_shift_mask(
+                    ci, shifts_arr, shift_is_zero, domain
+                )
+                cand_mask = cand_mask & (~self_excl)
 
             for s_idx in np.nonzero(cand_mask)[0]:
                 if aabb_dists[s_idx] > min_gap + eff_tol and aabb_dists[s_idx] >= min_clearance:
@@ -1395,6 +1638,8 @@ def verify_cylinder_packing(
 
         for i in range(n_cyl):
             ci = cyl_list[i]
+            if ci.continuous and b.axis == 2:
+                continue
             pts_i = pts_list[i]
             min_i = aabbs_min[i]
             max_i = aabbs_max[i]
@@ -1404,6 +1649,8 @@ def verify_cylinder_packing(
                 if i == j and snapped_map[(i, b.name)]:
                     continue
                 cj = cyl_list[j]
+                if cj.continuous and b.axis == 2:
+                    continue
                 m_j = sym_min_margin[(j, b.name)]
                 r_sum = ci.radius + cj.radius
                 pts_j_ref_base = ref_pts_list[j]

@@ -85,6 +85,12 @@ def _clone_cylinder_lightweight(cyl: DeformableCylinder3D) -> DeformableCylinder
     clone.radius = cyl.radius
     clone.youngs_modulus = cyl.youngs_modulus
     clone.max_deflection_ratio = cyl.max_deflection_ratio
+    clone.continuous = cyl.continuous
+    clone.waviness_amplitude_1 = cyl.waviness_amplitude_1
+    clone.waviness_amplitude_2 = cyl.waviness_amplitude_2
+    clone.waviness_phase_1 = cyl.waviness_phase_1
+    clone.waviness_phase_2 = cyl.waviness_phase_2
+    clone.waviness_harmonics = cyl.waviness_harmonics
     clone.nodal_loads_1 = np.zeros_like(cyl.nodal_loads_1)
     clone.nodal_loads_2 = np.zeros_like(cyl.nodal_loads_2)
     clone.dofs_1 = cyl.dofs_1.copy()

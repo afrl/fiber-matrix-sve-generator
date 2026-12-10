@@ -10,7 +10,7 @@ A Python library for generating Representative Volume Elements (RVEs) and Statis
   - Periodic (ghost fibers + corner periodic images), finite wall, reflection-symmetric, and per-edge mixed boundary conditions.
   - Monodisperse, Gaussian polydisperse, and custom/bimodal hybrid fiber radius distributions.
 - **3D Microstructure Packing**:
-  - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
+  - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models both finite-length (chopped) and infinite-length continuous (`continuous=True` or `fiber_length=math.inf`) misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending (and $C^\infty$ periodic waviness for 3D-periodic continuous fibers) and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
   - **3D Rigid Closed Irregular NURBS Particles**: Generates distinct watertight genus-0 irregular shapes (`ParticleShapeDescriptor`, `generate_nerds_nurbs_particle`, `ClosedNURBSShape`) and solves non-overlapping packing via rigid translation and SO(3) quaternion rotation (`RigidNURBSPackingRVE3D`), independently verified for clearance and strict rigidity (`verify_nurbs_packing_independent`).
 - **Conforming 2D & 3D Meshing**:
   - Unstructured 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) via GMSH OpenCASCADE boolean fragmentation with periodic node verification (`KDTree`).
@@ -89,13 +89,19 @@ Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) with e
 
 ![3D Euler-Bernoulli Fiber Bending](docs/assets/gallery/cylinders_3d_finite_bending.png)
 
-### 3. 3D Periodic Closed Irregular NURBS Particles (`VF = 16%`, 6 particles)
+### 3. 3D Continuous (Infinite-Length) Wavy Deformable Cylinders (`VF = 24%`, 8 fibers)
+3-axis `PERIODIC` continuous-fiber composite RVE (`continuous=True` / `fiber_length=math.inf`) whose fibers span the full RVE thickness from `bottom` to `top` with $C^1$-periodic sinusoidal waviness and Euler-Bernoulli contact bending, paired with its conforming 3D tetrahedral mesh (`X/Y/Z` periodic nodes verified, flush `Fibers_Bottom` / `Fibers_Top` cross-sections).
+- **Example script:** [`examples/continuous_cylinders_3d.py`](examples/continuous_cylinders_3d.py)
+
+![3D Continuous Wavy Deformable Cylinders](docs/assets/gallery/cylinders_3d_continuous.png)
+
+### 4. 3D Periodic Closed Irregular NURBS Particles (`VF = 16%`, 6 particles)
 3-axis `PERIODIC` 3D box populated with distinct watertight genus-0 irregular NURBS particles relaxed via rigid-body translation and SO(3) quaternion rotation, paired with its conforming 3D volume mesh constructed from exact Boehm-split NURBS solids (`X/Y/Z` periodic nodes verified).
 - **Example script:** [`examples/nurbs_particles_periodic_3d.py`](examples/nurbs_particles_periodic_3d.py)
 
 ![3D Periodic Closed Irregular NURBS Particles](docs/assets/gallery/nurbs_3d_periodic_particles.png)
 
-### 4. 3D Mixed-Boundary Triaxial NURBS Particles (`VF = 15%`, 7 particles)
+### 5. 3D Mixed-Boundary Triaxial NURBS Particles (`VF = 15%`, 7 particles)
 Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) of custom triaxial closed irregular NURBS shapes defined via explicit `ParticleShapeDescriptor`s, colored by sphericity alongside its conforming cutaway 3D tetrahedral mesh (`X/Y` periodic nodes verified).
 - **Example script:** [`examples/nurbs_particles_mixed_3d.py`](examples/nurbs_particles_mixed_3d.py)
 
@@ -363,6 +369,10 @@ mesh_viewer.set_cutaway("plane_z", fraction=0.55)
 cyl_viewer.close()
 mesh_viewer.close()
 ```
+
+**Continuous (infinite-length) fiber composites**: Pass `continuous=True` (or `fiber_length=math.inf`) to `DeformableCylinderRVE3D.initialize_box_rve(...)` so fibers span wall-to-wall from `bottom` to `top` without internal fiber ends:
+- With `boundary_type=BoundaryType.PERIODIC` (all 3 axes periodic) and `misalignment_std_deg > 0`, fibers are initialized with $C^\infty$ z-periodic waviness and default to `BeamEndCondition.PERIODIC`, yielding strictly 3D-periodic (`X/Y/Z`) conforming volume meshes (see [`examples/continuous_cylinders_3d.py`](examples/continuous_cylinders_3d.py)).
+- With `boundary_type={"x": BoundaryType.PERIODIC, "y": BoundaryType.PERIODIC, "z": BoundaryType.FINITE}` and `misalignment_std_deg > 0`, fibers are straight tilted continuous cylinders spanning the full thickness with flush elliptical cut faces on `Fibers_Bottom` / `Fibers_Top` and verified `X/Y` periodic matching.
 
 ### 5. 3D Rigid Closed Irregular NURBS Particles: Packing, Conforming Mesh & Visualization
 

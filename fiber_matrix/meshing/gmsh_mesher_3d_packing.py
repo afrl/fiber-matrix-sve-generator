@@ -968,11 +968,33 @@ class _BasePackingMesher3D:
                 trans_mat = _translation_matrix(
                     shift_vec[0], shift_vec[1], shift_vec[2]
                 )
-                gmsh.model.mesh.setPeriodic(2, matched_max, matched_min, trans_mat)
+                self._set_periodic_with_occ_fallback(2, matched_max, matched_min, trans_mat)
                 periodic_pairs.append((axis_name, matched_max, matched_min, shift_vec))
                 enforced[axis] = fully_paired
 
         return periodic_pairs, (enforced[0], enforced[1], enforced[2])
+
+    @staticmethod
+    def _set_periodic_with_occ_fallback(
+        dim: int,
+        slave_tags: Sequence[int],
+        master_tags: Sequence[int],
+        trans_mat: Sequence[float],
+    ) -> None:
+        """Call ``gmsh.model.mesh.setPeriodic`` with fallback for OCC 1e-7 BRep precision."""
+        try:
+            gmsh.model.mesh.setPeriodic(dim, list(slave_tags), list(master_tags), list(trans_mat))
+        except Exception as err:
+            if "No corresponding point" not in str(err):
+                raise
+            old_geom_tol = gmsh.option.getNumber("Geometry.Tolerance")
+            try:
+                gmsh.option.setNumber("Geometry.Tolerance", max(old_geom_tol, 1e-6))
+                gmsh.model.mesh.setPeriodic(
+                    dim, list(slave_tags), list(master_tags), list(trans_mat)
+                )
+            finally:
+                gmsh.option.setNumber("Geometry.Tolerance", old_geom_tol)
 
     def _collect_interface_surfaces(
         self, matrix_vol_set: Set[int], inclusion_vol_set: Set[int]
@@ -1413,7 +1435,7 @@ class _BasePackingMesher3D:
                     trans_mat = _translation_matrix(
                         shift_vec[0], shift_vec[1], shift_vec[2]
                     )
-                    gmsh.model.mesh.setPeriodic(2, max_tags, min_tags, trans_mat)
+                    self._set_periodic_with_occ_fallback(2, max_tags, min_tags, trans_mat)
         else:
             raise RuntimeError(
                 "Periodic 2D surface meshing failed to converge after "
@@ -1432,7 +1454,7 @@ class _BasePackingMesher3D:
     ) -> None:
         """Align periodic slave nodes whose 1D OCC curve projection stopped at ``1e-7``."""
         min_snap = 1e-14 * extent
-        max_snap = min(2e-7, 0.05 * extent)
+        max_snap = min(1e-6, 0.05 * extent)
         if max_snap <= min_snap:
             return
 
@@ -1666,27 +1688,79 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
         for cyl in cylinders:
             wrapped_mid = domain.wrap_point(cyl.midpoint)
             base_shift = wrapped_mid - cyl.midpoint
-            aabb_min, aabb_max = cyl.get_aabb(shift=base_shift)
-            shifts = domain.get_relevant_periodic_shifts(
-                aabb_min,
-                aabb_max,
-                margin=0.05 * cyl.radius,
-                include_zero=True,
-            )
-            if not shifts:
-                continue
 
             n_samples = (
                 int(centerline_samples)
                 if centerline_samples is not None
                 else max(int(cyl.beam.num_elements) + 1, 9)
             )
-            s_vals = np.linspace(0.0, cyl.length, n_samples, dtype=np.float64)
-            pts_world = cyl.get_centerline_points(s_vals) + base_shift[np.newaxis, :]
+            if cyl.continuous:
+                z_periodic = bool(domain.periodic_axes[2])
+                ends_base = cyl.get_centerline_points(
+                    np.array([0.0, cyl.length], dtype=np.float64)
+                ) + base_shift[np.newaxis, :]
+                end_tans = cyl.get_centerline_tangents(
+                    np.array([0.0, cyl.length], dtype=np.float64)
+                )
+                min_tz = min(
+                    abs(float(end_tans[0, 2])),
+                    abs(float(end_tans[1, 2])),
+                    abs(float(cyl.direction[2])),
+                )
+                safe_tz = max(min_tz, 0.1)
+                z_shortfall = max(
+                    0.0,
+                    float(ends_base[0, 2]) - float(domain.origin[2]),
+                    float(domain.max_corner[2]) - float(ends_base[1, 2]),
+                )
+                tilt_pad = (
+                    cyl.radius
+                    * math.sqrt(max(0.0, 1.0 - min_tz * min_tz))
+                    / safe_tz
+                )
+                pad_s = tilt_pad + (z_shortfall / safe_tz) + 0.75 * cyl.radius
+                if z_periodic:
+                    pad_s = min(pad_s, 0.45 * cyl.length)
+                n_ext = max(n_samples + 4, 15)
+                pts_ext, tans_ext = cyl.get_extended_centerline_points_and_tangents(
+                    pad_s, n_ext, z_periodic=z_periodic
+                )
+                pts_world = pts_ext + base_shift[np.newaxis, :]
+                tan0 = tans_ext[0]
+                aabb_min = pts_world.min(axis=0) - cyl.radius
+                aabb_max = pts_world.max(axis=0) + cyl.radius
+                raw_shifts = domain.get_relevant_periodic_shifts(
+                    aabb_min,
+                    aabb_max,
+                    margin=0.05 * cyl.radius,
+                    include_zero=True,
+                    max_image=None,
+                )
+                # Continuous cylinder already spans [z0 - pad, z1 + pad]; only tile lateral (x, y) shifts.
+                z_eps = 1e-12 * float(domain.dims[2])
+                shifts = [sh for sh in raw_shifts if abs(float(sh[2])) <= z_eps]
+            else:
+                aabb_min, aabb_max = cyl.get_aabb(shift=base_shift)
+                shifts = domain.get_relevant_periodic_shifts(
+                    aabb_min,
+                    aabb_max,
+                    margin=0.05 * cyl.radius,
+                    include_zero=True,
+                )
+                s_vals = np.linspace(0.0, cyl.length, n_samples, dtype=np.float64)
+                pts_world = cyl.get_centerline_points(s_vals) + base_shift[np.newaxis, :]
+                tan0 = cyl.get_centerline_tangents(np.array([0.0], dtype=np.float64))[0]
+
+            if not shifts:
+                continue
+
             pts_norm = (pts_world - domain.origin[np.newaxis, :]) * scale_factor
             r_scaled = float(cyl.radius * scale_factor)
 
-            if cyl.max_deflection() <= 1e-10 * cyl.radius:
+            is_straight = (
+                cyl.max_deflection() <= 1e-10 * cyl.radius and not cyl.has_waviness
+            )
+            if is_straight:
                 p0 = pts_norm[0]
                 vec = pts_norm[-1] - pts_norm[0]
                 vol_tag = gmsh.model.occ.addCylinder(
@@ -1699,6 +1773,41 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                     r_scaled,
                 )
                 base_dt = (3, int(vol_tag))
+            elif cyl.continuous and domain.periodic_axes[2]:
+                # Build a holonomy-free lofted solid via path-independent cross-section
+                # frames so the OCC seam vertex on z=0 and z=Lz matches to machine precision.
+                max_tx = float(np.max(np.abs(tans_ext[:, 0])))
+                ref_axis = (
+                    np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                    if max_tx < 0.85
+                    else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                )
+                circle_tags: List[int] = []
+                wire_tags: List[int] = []
+                for p_n, t_k in zip(pts_norm, tans_ext):
+                    tn = t_k / max(float(np.linalg.norm(t_k)), 1e-15)
+                    uk = ref_axis - float(np.dot(ref_axis, tn)) * tn
+                    uk /= max(float(np.linalg.norm(uk)), 1e-15)
+                    ctag = gmsh.model.occ.addCircle(
+                        float(p_n[0]),
+                        float(p_n[1]),
+                        float(p_n[2]),
+                        r_scaled,
+                        zAxis=[float(tn[0]), float(tn[1]), float(tn[2])],
+                        xAxis=[float(uk[0]), float(uk[1]), float(uk[2])],
+                    )
+                    wtag = gmsh.model.occ.addWire([ctag])
+                    circle_tags.append(int(ctag))
+                    wire_tags.append(int(wtag))
+                loft_out = gmsh.model.occ.addThruSections(wire_tags, makeSolid=True)
+                loft_vols = [dt for dt in loft_out if dt[0] == 3]
+                if not loft_vols:
+                    raise RuntimeError(
+                        f"OCC addThruSections did not return a 3D solid for cylinder {cyl.index}."
+                    )
+                base_dt = (3, int(loft_vols[0][1]))
+                helper_entities = [(1, w) for w in wire_tags] + [(1, c) for c in circle_tags]
+                gmsh.model.occ.remove(helper_entities, recursive=True)
             else:
                 pt_tags = [
                     gmsh.model.occ.addPoint(float(p[0]), float(p[1]), float(p[2]))
@@ -1707,7 +1816,6 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                 spline_tag = gmsh.model.occ.addSpline(pt_tags)
                 wire_tag = gmsh.model.occ.addWire([spline_tag])
 
-                tan0 = cyl.get_centerline_tangents(np.array([0.0], dtype=np.float64))[0]
                 tan_norm = float(np.linalg.norm(tan0))
                 if tan_norm <= 1e-15:
                     tan0 = cyl.direction

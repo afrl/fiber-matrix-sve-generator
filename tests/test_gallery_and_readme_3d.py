@@ -38,6 +38,7 @@ EXPECTED_3D_GALLERY_ASSETS = [
     "docs/assets/gallery/gallery_3d_overview.png",
     "docs/assets/gallery/cylinders_3d_periodic_misaligned.png",
     "docs/assets/gallery/cylinders_3d_finite_bending.png",
+    "docs/assets/gallery/cylinders_3d_continuous.png",
     "docs/assets/gallery/cylinders_3d_relaxation.gif",
     "docs/assets/gallery/nurbs_3d_periodic_particles.png",
     "docs/assets/gallery/nurbs_3d_mixed_boundary.png",
@@ -47,6 +48,7 @@ EXPECTED_3D_GALLERY_ASSETS = [
 STANDALONE_3D_BUILDERS = [
     "examples/deformable_cylinders_periodic_3d.py",
     "examples/deformable_cylinders_bending_3d.py",
+    "examples/continuous_cylinders_3d.py",
     "examples/nurbs_particles_periodic_3d.py",
     "examples/nurbs_particles_mixed_3d.py",
 ]

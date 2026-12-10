@@ -538,49 +538,168 @@ def _parallel_transport_frames(tans: np.ndarray) -> Tuple[np.ndarray, np.ndarray
     return u, v
 
 
+def _clip_tris_against_z_plane(
+    tri_verts: np.ndarray,
+    tri_vals: np.ndarray,
+    z_plane: float,
+    keep_above: bool,
+) -> Tuple[np.ndarray, np.ndarray, List[Tuple[np.ndarray, np.ndarray]]]:
+    """Clip triangles against ``z >= z_plane`` (or ``z <= z_plane``) and return cut edges."""
+    if tri_verts.shape[0] == 0:
+        return tri_verts, tri_vals, []
+
+    sign = 1.0 if keep_above else -1.0
+    signed_d = sign * (tri_verts[:, :, 2] - z_plane)  # (T, 3)
+    inside = signed_d >= -1e-12
+    n_in = np.sum(inside, axis=1)
+
+    out_tris: List[np.ndarray] = []
+    out_vals: List[np.ndarray] = []
+    cut_edges: List[Tuple[np.ndarray, np.ndarray]] = []
+
+    all_in = n_in == 3
+    if np.any(all_in):
+        out_tris.append(tri_verts[all_in])
+        out_vals.append(tri_vals[all_in])
+
+    partial_indices = np.nonzero((n_in == 1) | (n_in == 2))[0]
+    for idx in partial_indices:
+        tri = tri_verts[idx]
+        d = signed_d[idx]
+        val = float(tri_vals[idx])
+        poly: List[np.ndarray] = []
+        intersections: List[np.ndarray] = []
+        for k in range(3):
+            p_curr = tri[k]
+            p_next = tri[(k + 1) % 3]
+            d_curr = float(d[k])
+            d_next = float(d[(k + 1) % 3])
+            in_curr = d_curr >= -1e-12
+            in_next = d_next >= -1e-12
+            if in_curr:
+                poly.append(p_curr)
+            if in_curr != in_next:
+                denom = d_curr - d_next
+                t = 0.0 if abs(denom) <= 1e-30 else (d_curr / denom)
+                t = min(1.0, max(0.0, t))
+                p_int = p_curr + t * (p_next - p_curr)
+                p_int[2] = z_plane
+                poly.append(p_int)
+                intersections.append(p_int)
+        if len(intersections) == 2:
+            if float(np.linalg.norm(intersections[1] - intersections[0])) > 1e-12:
+                cut_edges.append((intersections[0], intersections[1]))
+        if len(poly) == 3:
+            out_tris.append(np.array([poly], dtype=np.float64))
+            out_vals.append(np.array([val], dtype=np.float64))
+        elif len(poly) == 4:
+            out_tris.append(
+                np.array([[poly[0], poly[1], poly[2]], [poly[0], poly[2], poly[3]]], dtype=np.float64)
+            )
+            out_vals.append(np.array([val, val], dtype=np.float64))
+
+    if not out_tris:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty(0, dtype=np.float64), cut_edges
+    return np.concatenate(out_tris, axis=0), np.concatenate(out_vals, axis=0), cut_edges
+
+
+def _build_flat_z_cap_tris(
+    cut_edges: List[Tuple[np.ndarray, np.ndarray]],
+    z_plane: float,
+    outward_z: float,
+    cap_val: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build outward-oriented fan triangles closing a convex/star cut loop on ``z = z_plane``."""
+    if len(cut_edges) < 3:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+    pts_all = np.array([p for edge in cut_edges for p in edge], dtype=np.float64)
+    center = np.mean(pts_all, axis=0)
+    center[2] = z_plane
+
+    tris: List[np.ndarray] = []
+    for p_a, p_b in cut_edges:
+        cross_z = (p_a[0] - center[0]) * (p_b[1] - center[1]) - (p_a[1] - center[1]) * (p_b[0] - center[0])
+        if abs(cross_z) <= 1e-24:
+            continue
+        if (cross_z * outward_z) > 0.0:
+            tris.append(np.array([center, p_a, p_b], dtype=np.float64))
+        else:
+            tris.append(np.array([center, p_b, p_a], dtype=np.float64))
+    if not tris:
+        return np.empty((0, 3, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+    arr = np.stack(tris, axis=0)
+    return arr, np.full(arr.shape[0], float(cap_val), dtype=np.float64)
+
+
 def _build_cylinder_tube_mesh(
     cyl: DeformableCylinder3D,
     *,
     axial_samples: int,
     ring_points: int,
     shift: Optional[np.ndarray] = None,
+    domain: Optional[BoxDomain3D] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Build closed outward-oriented tubular triangle mesh for a deformable cylinder.
 
-    Returns
-    -------
-    Tuple[np.ndarray, np.ndarray]
-        ``(tri_verts, tri_deflections)`` where ``tri_verts`` has shape ``(T, 3, 3)``
-        and ``tri_deflections`` has shape ``(T,)`` containing the local transverse
-        deflection magnitude associated with each triangle.
+    For continuous cylinders (``cyl.continuous=True``) when ``domain`` is supplied,
+    the tube is extended past the bottom and top faces and cleanly clipped flush
+    with ``z = domain.origin[2]`` and ``z = domain.max_corner[2]`` with flat caps.
     """
-    s_vals = np.linspace(0.0, cyl.length, axial_samples, dtype=np.float64)
-    pts = cyl.get_centerline_points(s_vals)
-    tans = cyl.get_centerline_tangents(s_vals)
+    if cyl.continuous and domain is not None:
+        z_min = float(domain.origin[2])
+        z_max = float(domain.max_corner[2])
+        z_periodic = bool(domain.periodic_axes[2])
+        end_tans = cyl.get_centerline_tangents(np.array([0.0, cyl.length], dtype=np.float64))
+        min_tz = min(
+            abs(float(end_tans[0, 2])),
+            abs(float(end_tans[1, 2])),
+            abs(float(cyl.direction[2])),
+        )
+        safe_tz = max(min_tz, 0.1)
+        pad_s = (
+            cyl.radius * math.sqrt(max(0.0, 1.0 - min_tz * min_tz)) / safe_tz
+            + 0.75 * cyl.radius
+        )
+        if z_periodic:
+            pad_s = min(pad_s, 0.45 * cyl.length)
+        n_ext = max(int(axial_samples) + 4, 16)
+        pts, tans = cyl.get_extended_centerline_points_and_tangents(
+            pad_s, n_ext, z_periodic=z_periodic
+        )
+        n_actual = pts.shape[0]
+        if z_periodic:
+            n_per_period = max(n_ext - 1, 2 * cyl.beam.num_elements, 24)
+            ds = cyl.length / float(n_per_period)
+            k_pad = max(4, int(math.ceil(pad_s / ds)))
+            s_ext = np.arange(-k_pad, n_per_period + k_pad + 1, dtype=np.float64) * ds
+            s_clamped = np.mod(s_ext, cyl.length)
+        else:
+            s_ext = np.linspace(-pad_s, cyl.length + pad_s, n_actual, dtype=np.float64)
+            s_clamped = np.clip(s_ext, 0.0, cyl.length)
+        v_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_1, s_clamped)
+        w_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_2, s_clamped)
+        def_mag = np.hypot(v_def, w_def)
+    else:
+        s_vals = np.linspace(0.0, cyl.length, axial_samples, dtype=np.float64)
+        pts = cyl.get_centerline_points(s_vals)
+        tans = cyl.get_centerline_tangents(s_vals)
+        v_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_1, s_vals)
+        w_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_2, s_vals)
+        def_mag = np.hypot(v_def, w_def)
+
     if shift is not None:
         pts = pts + shift[np.newaxis, :]
-
-    # Local transverse deflection magnitude along s.
-    v_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_1, s_vals)
-    w_def = cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_2, s_vals)
-    def_mag = np.hypot(v_def, w_def)
 
     u_frame, v_frame = _parallel_transport_frames(tans)
     angles = np.linspace(0.0, 2.0 * math.pi, ring_points, endpoint=False)
     cos_a = np.cos(angles)[np.newaxis, :, np.newaxis]
     sin_a = np.sin(angles)[np.newaxis, :, np.newaxis]
 
-    # Ring vertices: (axial_samples, ring_points, 3)
     rings = (
         pts[:, np.newaxis, :]
         + cyl.radius * (cos_a * u_frame[:, np.newaxis, :] + sin_a * v_frame[:, np.newaxis, :])
     )
 
-    # Lateral triangles: outward orientation since (u, v, t) is right-handed -> (t x u = v).
-    # For ring k -> k+1 and angle j -> j_next:
-    # Edge along +t cross edge along +theta gives inward normal (-r), so orient:
-    # tri1 = (p[k, j], p[k, j_next], p[k+1, j_next]) -> (e_theta) x (e_t) = +r (OUTWARD).
-    # tri2 = (p[k, j], p[k+1, j_next], p[k+1, j]) -> OUTWARD.
     j_idx = np.arange(ring_points)
     j_next = (j_idx + 1) % ring_points
 
@@ -594,6 +713,33 @@ def _build_cylinder_tube_mesh(
 
     seg_def = 0.5 * (def_mag[:-1] + def_mag[1:])
     seg_def_rep = np.repeat(seg_def, ring_points)
+
+    if cyl.continuous and domain is not None:
+        lat_verts = np.concatenate((lat_tri1, lat_tri2), axis=0)
+        lat_defs = np.concatenate((seg_def_rep, seg_def_rep), axis=0)
+        z_min = float(domain.origin[2])
+        z_max = float(domain.max_corner[2])
+        v_bot_clipped, d_bot_clipped, edges_bot = _clip_tris_against_z_plane(
+            lat_verts, lat_defs, z_min, keep_above=True
+        )
+        v_clipped, d_clipped, edges_top = _clip_tris_against_z_plane(
+            v_bot_clipped, d_bot_clipped, z_max, keep_above=False
+        )
+        end_v0 = float(np.hypot(
+            cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_1, np.array([0.0]))[0],
+            cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_2, np.array([0.0]))[0],
+        ))
+        end_v1 = float(np.hypot(
+            cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_1, np.array([cyl.length]))[0],
+            cyl.beam.beam_1d.evaluate_deflection(cyl.dofs_2, np.array([cyl.length]))[0],
+        ))
+        cap_bot_v, cap_bot_d = _build_flat_z_cap_tris(edges_bot, z_min, -1.0, end_v0)
+        cap_top_v, cap_top_d = _build_flat_z_cap_tris(edges_top, z_max, +1.0, end_v1)
+        parts_v = [arr for arr in (v_clipped, cap_bot_v, cap_top_v) if arr.shape[0] > 0]
+        parts_d = [arr for arr in (d_clipped, cap_bot_d, cap_top_d) if arr.shape[0] > 0]
+        if not parts_v:
+            return np.empty((0, 3, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+        return np.concatenate(parts_v, axis=0), np.concatenate(parts_d, axis=0)
 
     # Start cap at s = 0 (outward normal = -t[0]): (center, ring[j_next], ring[j])
     c_start = np.broadcast_to(pts[0], (ring_points, 3))
@@ -746,15 +892,22 @@ def draw_cylinders_3d(
     misalignments = [c.effective_misalignment_angle() for c in cyl_list]
 
     # Precompute periodic shifts and meshes.
+    z_eps = 1e-12 * float(domain.dims[2])
     for idx_i, cyl in enumerate(cyl_list):
         aabb_min, aabb_max = cyl.get_aabb()
         rel_shifts = domain.get_relevant_periodic_shifts(
-            aabb_min, aabb_max, margin=0.05 * cyl.radius, include_zero=False
+            aabb_min,
+            aabb_max,
+            margin=0.05 * cyl.radius,
+            include_zero=False,
+            max_image=None if cyl.continuous else 1,
         )
+        if cyl.continuous:
+            rel_shifts = [sh for sh in rel_shifts if abs(float(sh[2])) <= z_eps]
 
         # Primary cylinder mesh.
         tri_v, tri_d = _build_cylinder_tube_mesh(
-            cyl, axial_samples=axial_samples, ring_points=ring_points, shift=None
+            cyl, axial_samples=axial_samples, ring_points=ring_points, shift=None, domain=domain
         )
         if clip_to_domain:
             mask = _filter_tris_in_domain(tri_v, domain)
@@ -763,7 +916,7 @@ def draw_cylinders_3d(
             # Also include the clipped interior portion of periodic images entering the box.
             for sh in rel_shifts:
                 g_v, g_d = _build_cylinder_tube_mesh(
-                    cyl, axial_samples=axial_samples, ring_points=ring_points, shift=sh
+                    cyl, axial_samples=axial_samples, ring_points=ring_points, shift=sh, domain=domain
                 )
                 g_mask = _filter_tris_in_domain(g_v, domain)
                 if np.any(g_mask):
@@ -780,7 +933,11 @@ def draw_cylinders_3d(
             ghost_col = np.array(mcolors.to_rgba("#64748b", alpha=0.22), dtype=np.float64)
             for sh in rel_shifts:
                 g_v, _ = _build_cylinder_tube_mesh(
-                    cyl, axial_samples=max(8, axial_samples // 2), ring_points=max(8, ring_points // 2), shift=sh
+                    cyl,
+                    axial_samples=max(8, axial_samples // 2),
+                    ring_points=max(8, ring_points // 2),
+                    shift=sh,
+                    domain=domain,
                 )
                 ghost_tris_list.append(g_v)
                 ghost_rgba_list.append(np.broadcast_to(ghost_col, (g_v.shape[0], 4)).copy())
