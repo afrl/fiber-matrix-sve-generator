@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -1155,6 +1156,64 @@ class DeformableCylinderRVE3D:
         result = solver.solve(self.cylinders, self.domain)
         self.last_result = result
         return result
+
+    def create_mesh(
+        self,
+        mesh_name: str = "DeformableCylinderRVE3D",
+        **kwargs: Any,
+    ) -> "Mesh3DResult":
+        """Generate a conforming 3D volume mesh for the initialized cylinder RVE."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before create_mesh().")
+        from fiber_matrix.meshing.gmsh_mesher_3d_packing import (
+            DeformableCylinderMesher3D,
+        )
+
+        return DeformableCylinderMesher3D(mesh_name).create_mesh(
+            self.cylinders, self.domain, **kwargs
+        )
+
+    def draw(self, **kwargs: Any) -> Tuple[Any, Any]:
+        """Draw the 3D deformable cylinder microstructure."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before draw().")
+        from fiber_matrix.visualization.plotting_3d import draw_cylinders_3d
+
+        return draw_cylinders_3d(self.cylinders, self.domain, **kwargs)
+
+    def animate(
+        self,
+        output_path: Union[str, Path],
+        *,
+        solve_kwargs: Optional[Dict[str, Any]] = None,
+        **gif_kwargs: Any,
+    ) -> Tuple[CylinderPackingResult, Path]:
+        """Solve the RVE while recording and exporting a 3D relaxation GIF."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before animate().")
+        from fiber_matrix.visualization.animation_3d import (
+            animate_cylinder_packing_3d,
+        )
+
+        return animate_cylinder_packing_3d(
+            self, output_path, solve_kwargs=solve_kwargs, **gif_kwargs
+        )
+
+    def create_viewer(
+        self,
+        *,
+        show: bool = False,
+        block: bool = True,
+        **kwargs: Any,
+    ) -> "InteractiveViewer3D":
+        """Create an interactive 3D viewer for the initialized cylinder RVE."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before create_viewer().")
+        from fiber_matrix.visualization.viewer_3d import create_cylinder_viewer_3d
+
+        return create_cylinder_viewer_3d(
+            self.cylinders, self.domain, show=show, block=block, **kwargs
+        )
 
 
 def _sample_cylinder_surface_rings(

@@ -1,21 +1,26 @@
 # Fiber Matrix SVE Generator
 
-A Python library for generating Representative Volume Elements (RVEs) of fiber-reinforced composites. It handles random fiber placement, periodic boundary conditions, and generates high-quality unstructured meshes using [GMSH](https://gmsh.info/).
+A Python library for generating Representative Volume Elements (RVEs) and Statistical Volume Elements (SVEs) of fiber- and particle-reinforced composites in 2D and 3D. It handles deterministic random inclusion placement, periodic/finite/symmetric boundary conditions, 3D Euler-Bernoulli deformable cylinders (fiber misalignment), 3D rigid closed irregular NURBS particles, conforming unstructured meshing via [GMSH](https://gmsh.info/), and static, animated, and interactive visualization.
 
 ## Features
 
-- **Geometric Generation**:
+- **2D Geometric Generation**:
   - Random or user-specified fiber placement with deterministic overlap resolution (`np.random.seed`).
   - Square, rectangular, regular hexagonal, and arbitrary simple polygon RVE/SVE domains.
   - Periodic (ghost fibers + corner periodic images), finite wall, reflection-symmetric, and per-edge mixed boundary conditions.
   - Monodisperse, Gaussian polydisperse, and custom/bimodal hybrid fiber radius distributions.
-- **Robust Meshing**:
-  - Unstructured meshing via GMSH Python API with OpenCASCADE boolean fragmentation.
-  - 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) with periodic node verification (`KDTree`).
-  - Automatic physical group tagging for `Matrix`, `Fibers`, optional material-specific or composite 3D boundary surfaces, and mechanical 3D anchor nodes.
-- **Visualization**:
-  - Animated GIF export of iterative fiber-packing relaxation.
-  - Matplotlib plotting of RVE geometry, periodic ghost fibers, and boundary types.
+- **3D Microstructure Packing**:
+  - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
+  - **3D Rigid Closed Irregular NURBS Particles**: Generates distinct watertight genus-0 irregular shapes (`ParticleShapeDescriptor`, `generate_nerds_nurbs_particle`, `ClosedNURBSShape`) and solves non-overlapping packing via rigid translation and SO(3) quaternion rotation (`RigidNURBSPackingRVE3D`), independently verified for clearance and strict rigidity (`verify_nurbs_packing_independent`).
+- **Conforming 2D & 3D Meshing**:
+  - Unstructured 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) via GMSH OpenCASCADE boolean fragmentation with periodic node verification (`KDTree`).
+  - **Native 3D Conforming Volume Meshing**: Exact OpenCASCADE curved swept pipes (`DeformableCylinderMesher3D`) and Boehm knot-insertion split closed NURBS solids (`RigidNURBSMesher3D`) with conformal shared matrix/inclusion interfaces, physical volume/surface/interface/anchor groups, bidirectional 3D periodicity enforcement, and independent mesh quality verification (`verify_3d_volume_mesh`).
+  - Automatic physical group tagging for `Matrix`, `Fibers` / `Particles`, optional material-specific or composite 3D boundary surfaces, optional `Interface` surfaces, and mechanical 3D anchor nodes (`anchor_xyz`, `anchor_yz`, `anchor_z`).
+- **2D & 3D Visualization**:
+  - 2D Matplotlib plotting (`draw_rve`) and animated GIF export of 2D packing relaxation.
+  - **3D Static Visualization**: Lambertian-shaded 3D microstructure renders (`draw_cylinders_3d`, `draw_nurbs_particles_3d`, `save_*_figure_3d`) and octant/planar cutaway conforming 3D tetrahedral mesh renders (`draw_mesh_3d`, `save_mesh_figure_3d`).
+  - **3D Relaxation Animations**: Multi-frame animated GIF exporters for both 3D packing modes (`CylinderPackingRecorder3D`, `NURBSPackingRecorder3D`, `animate_cylinder_packing_3d`, `animate_nurbs_packing_3d`).
+  - **Interactive 3D Viewer**: Matplotlib-based interactive 3D inspector (`InteractiveViewer3D`, `create_cylinder_viewer_3d`, `create_nurbs_viewer_3d`, `create_mesh_viewer_3d`) with cutaway slice slider, opacity slider, visibility toggles, and camera reset controls.
 
 ## Microstructure & Mesh Gallery
 
@@ -65,6 +70,52 @@ During `solve_fiber_locations`, overlapping random placements are iteratively re
 <p align="center">
   <img src="docs/assets/gallery/packing_relaxation.gif" alt="Iterative Fiber Packing Relaxation" width="460" />
 </p>
+
+## 3D Microstructure & Conforming Mesh Gallery
+
+All 3D gallery figures and animations below are generated reproducibly by [`examples/generate_gallery_3d.py`](examples/generate_gallery_3d.py) using the standalone 3D scripts in [`examples/`](examples/). Every 3D volume mesh shown is independently verified via `verify_3d_volume_mesh` for positive element volumes, zero inverted tetrahedra, conformal shared interfaces, and bidirectional periodic node matching.
+
+![3D Microstructure & Conforming Volume Mesh Gallery Overview](docs/assets/gallery/gallery_3d_overview.png)
+
+### 1. 3D Periodic Misaligned Deformable Cylinders (`VF = 18%`, 8 fibers)
+3-axis `PERIODIC` 3D box RVE of misaligned Euler-Bernoulli cylinders colored by effective misalignment angle, paired with its octant-cutaway conforming 3D tetrahedral volume mesh (`X/Y/Z` periodic boundary nodes verified).
+- **Example script:** [`examples/deformable_cylinders_periodic_3d.py`](examples/deformable_cylinders_periodic_3d.py)
+
+![3D Periodic Misaligned Deformable Cylinders](docs/assets/gallery/cylinders_3d_periodic_misaligned.png)
+
+### 2. 3D Euler-Bernoulli Fiber Bending — Mixed Boundaries (`VF = 20%`, 9 fibers)
+Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) with elevated initial misalignment producing pronounced Euler-Bernoulli beam bending curvature (colored by local Euler-Bernoulli transverse deflection magnitude) and a conforming curved-pipe 3D mesh (`X/Y` periodic nodes verified).
+- **Example script:** [`examples/deformable_cylinders_bending_3d.py`](examples/deformable_cylinders_bending_3d.py)
+
+![3D Euler-Bernoulli Fiber Bending](docs/assets/gallery/cylinders_3d_finite_bending.png)
+
+### 3. 3D Periodic Closed Irregular NURBS Particles (`VF = 16%`, 6 particles)
+3-axis `PERIODIC` 3D box populated with distinct watertight genus-0 irregular NURBS particles relaxed via rigid-body translation and SO(3) quaternion rotation, paired with its conforming 3D volume mesh constructed from exact Boehm-split NURBS solids (`X/Y/Z` periodic nodes verified).
+- **Example script:** [`examples/nurbs_particles_periodic_3d.py`](examples/nurbs_particles_periodic_3d.py)
+
+![3D Periodic Closed Irregular NURBS Particles](docs/assets/gallery/nurbs_3d_periodic_particles.png)
+
+### 4. 3D Mixed-Boundary Triaxial NURBS Particles (`VF = 15%`, 7 particles)
+Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) of custom triaxial closed irregular NURBS shapes defined via explicit `ParticleShapeDescriptor`s, colored by sphericity alongside its conforming cutaway 3D tetrahedral mesh (`X/Y` periodic nodes verified).
+- **Example script:** [`examples/nurbs_particles_mixed_3d.py`](examples/nurbs_particles_mixed_3d.py)
+
+![3D Mixed-Boundary Triaxial NURBS Particles](docs/assets/gallery/nurbs_3d_mixed_boundary.png)
+
+### 3D Packing-Relaxation Animations
+Both 3D packing modes support multi-frame relaxation GIF export via `rve.animate(...)` (or `CylinderPackingRecorder3D` / `NURBSPackingRecorder3D`), capturing progression from initial overlapping placement to converged equilibrium:
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/assets/gallery/cylinders_3d_relaxation.gif" alt="3D Deformable Cylinder Bending Relaxation" width="420" /><br />
+      <em>3D Deformable Cylinder Euler-Bernoulli Bending Relaxation</em>
+    </td>
+    <td align="center">
+      <img src="docs/assets/gallery/nurbs_3d_relaxation.gif" alt="3D Rigid NURBS Particle SO(3) Relaxation" width="420" /><br />
+      <em>3D Rigid Closed NURBS Particle Translation + SO(3) Relaxation</em>
+    </td>
+  </tr>
+</table>
 
 ## Installation
 
@@ -244,6 +295,151 @@ plotting.draw_rve(rve.fibers, rve.boundaries, ax=ax)
 plt.show()
 ```
 
+### 4. 3D Deformable Cylinders: Packing, Conforming Mesh & Visualization
+
+Generate a 3D misaligned deformable cylinder RVE (Euler-Bernoulli beam theory), record a relaxation GIF, build a conforming periodic 3D tetrahedral volume mesh, verify mesh quality, save cutaway figures, and launch an interactive 3D viewer:
+
+```python
+from fiber_matrix import (
+    BeamEndCondition,
+    BoundaryType,
+    DeformableCylinderRVE3D,
+    create_mesh_viewer_3d,
+    save_cylinders_figure_3d,
+    save_mesh_figure_3d,
+    verify_3d_volume_mesh,
+    verify_cylinder_packing,
+)
+
+# 1. Initialize a 3-axis periodic 3D box RVE of misaligned deformable cylinders
+rve = DeformableCylinderRVE3D()
+rve.initialize_box_rve(
+    num_fibers=6,
+    vf=0.16,
+    avg_diam=2.0,
+    aspect_ratios=(1.0, 1.0, 1.45),
+    fiber_length_ratio=0.72,
+    boundary_type=BoundaryType.PERIODIC,
+    misalignment_std_deg=10.0,
+    end_condition=BeamEndCondition.SIMPLY_SUPPORTED,
+    num_elements=10,
+    seed=19,
+)
+
+# 2. Solve coupled Euler-Bernoulli bending + rigid translation and export GIF
+result, gif_path = rve.animate(
+    "cylinders_3d_relaxation.gif",
+    solve_kwargs={"min_spacing_ratio": 0.06, "rigid_mobility": 0.20},
+    color_by="deflection",
+    max_frames=20,
+)
+pack_report = verify_cylinder_packing(rve.cylinders, rve.domain, min_gap=0.06 * 2.0)
+assert result.converged and pack_report.passed
+
+# 3. Generate a conforming 3D periodic tetrahedral volume mesh (.msh + .vtk)
+mesh_result = rve.create_mesh(
+    mesh_name="cylinders_rve_3d",
+    mesh_size_factor=0.95,
+    check_periodicity=True,
+    surface_groups=True,
+    interface_group=True,
+    anchor_node_groups=True,
+)
+quality = verify_3d_volume_mesh(mesh_result.msh_path, rve.domain, check_periodicity=True)
+assert quality.passed and quality.conformal_interface and quality.periodicity_passed
+
+# 4. Save static shaded 3D figures (microstructure + octant-cutaway mesh)
+save_cylinders_figure_3d(
+    rve.cylinders, rve.domain, "cylinders_3d.png", color_by="deflection", show_centerlines=True
+)
+save_mesh_figure_3d(mesh_result.msh_path, "cylinders_3d_mesh.png", cutaway="octant")
+
+# 5. Construct interactive 3D viewers (call viewer.show() in an interactive session)
+cyl_viewer = rve.create_viewer(show=False)
+mesh_viewer = create_mesh_viewer_3d(mesh_result.msh_path, cutaway_mode="octant", show=False)
+mesh_viewer.set_cutaway("plane_z", fraction=0.55)
+# cyl_viewer.show()
+# mesh_viewer.show()
+cyl_viewer.close()
+mesh_viewer.close()
+```
+
+### 5. 3D Rigid Closed Irregular NURBS Particles: Packing, Conforming Mesh & Visualization
+
+Generate distinct watertight genus-0 irregular NURBS particles, solve non-overlapping rigid translation + SO(3) rotation, generate a conforming periodic 3D volume mesh via exact Boehm-split NURBS solids, and visualize:
+
+```python
+from fiber_matrix import (
+    BoundaryType,
+    ParticleShapeDescriptor,
+    RigidNURBSPackingRVE3D,
+    save_mesh_figure_3d,
+    save_nurbs_figure_3d,
+    verify_3d_volume_mesh,
+    verify_nurbs_packing_independent,
+)
+
+# 1. Define distinct triaxial irregular NURBS particle descriptors
+descriptors = [
+    ParticleShapeDescriptor(
+        equivalent_radius=1.0,
+        aspect_ratios=(1.35, 1.0, 0.72),
+        roughness=0.22,
+        angularity=0.45,
+        seed=100 + i,
+    )
+    for i in range(4)
+]
+
+rve = RigidNURBSPackingRVE3D()
+rve.initialize_box_rve(
+    num_particles=len(descriptors),
+    vf=0.14,
+    boundary_type=BoundaryType.PERIODIC,
+    shape_descriptors=descriptors,
+    seed=11,
+)
+initial_sigs = [p.shape.rigidity_signature() for p in rve.particles]
+
+# 2. Solve rigid-body + SO(3) relaxation while recording an animated GIF
+result, gif_path = rve.animate(
+    "nurbs_3d_relaxation.gif",
+    solve_kwargs={"min_spacing_ratio": 0.06, "iterations_max": 400},
+    color_by="index",
+    max_frames=20,
+)
+pack_report = verify_nurbs_packing_independent(
+    rve.particles, rve.domain, min_gap=0.06 * 2.0, initial_signatures=initial_sigs
+)
+assert result.converged and pack_report.passed and pack_report.rigidity_preserved
+
+# 3. Generate a conforming 3D periodic tetrahedral volume mesh (.msh + .vtk)
+mesh_result = rve.create_mesh(
+    mesh_name="nurbs_rve_3d",
+    mesh_size_factor=0.78,
+    check_periodicity=True,
+    surface_groups=True,
+    anchor_node_groups=True,
+)
+quality = verify_3d_volume_mesh(mesh_result.msh_path, rve.domain, check_periodicity=True)
+assert quality.passed and quality.conformal_interface and quality.periodicity_passed
+
+# 4. Save static 3D microstructure & cutaway mesh figures, or open interactive viewer
+save_nurbs_figure_3d(rve.particles, rve.domain, "nurbs_3d.png", color_by="sphericity")
+save_mesh_figure_3d(
+    mesh_result.msh_path, "nurbs_3d_mesh.png", cutaway="octant", inclusion_color="#ea580c"
+)
+viewer = rve.create_viewer(show=False)
+# viewer.show()
+viewer.close()
+```
+
+Native 3D conforming meshes (`DeformableCylinderMesher3D` and `RigidNURBSMesher3D`) follow the same physical group conventions as the extruded 3D mesher:
+- **Volume groups (3D)**: `Matrix` and `Fibers` (cylinders) or `Particles` (NURBS particles; customizable via `inclusion_group_name`).
+- **Exterior boundary surface groups (2D)**: `Matrix_{Side}` and `{Fibers|Particles}_{Side}` when `surface_groups=True`, optional `composite_{side}` when `composite_surface_groups=True`, and optional shared internal `Interface` surfaces when `interface_group=True`.
+- **Anchor node groups (0D)**: `anchor_xyz`, `anchor_yz`, and `anchor_z` when `anchor_node_groups=True`.
+- **Non-uniform refinement**: Pass `uniform_mesh=False` with `fiber_mesh_size` (or `particle_mesh_size`), `matrix_mesh_size`, `boundary_mesh_size`, `interface_refinement_distance`, and `boundary_refinement_distance`.
+
 ## Documentation
 
 Full API documentation is published at:
@@ -271,12 +467,13 @@ GitHub Pages.
 ## Project Structure
 
 - `fiber_matrix/`: Main package source.
-  - `models/`: Geometric entities (Fiber, Boundary).
-  - `generation/`: Packing algorithms.
-  - `meshing/`: GMSH interface and boolean logic.
-  - `visualization/`: Matplotlib helpers.
-- `docs/`: Documentation source files.
-- `examples/`: Example scripts.
+  - `models/`: 2D and 3D geometric entities (`fiber.py`, `boundary.py`, `boundary_3d.py`, `beam.py`, `cylinder_3d.py`, `nurbs.py`, `nurbs_generator.py`, `rigid_particle_3d.py`).
+  - `generation/`: 2D fiber placement (`placement.py`), 3D deformable cylinder packing (`cylinder_packing_3d.py`), and 3D rigid NURBS collision & packing (`nurbs_collision.py`, `nurbs_packing_3d.py`).
+  - `meshing/`: GMSH OpenCASCADE meshers for 2D (`gmsh_mesher.py`), extruded 3D (`gmsh_mesher_3d.py`), and native 3D conforming cylinders & NURBS particles (`gmsh_mesher_3d_packing.py`).
+  - `visualization/`: 2D plotting (`plotting.py`), 3D static microstructure & cutaway mesh plotting (`plotting_3d.py`), 3D packing-relaxation GIF exporters (`animation_3d.py`), and interactive 3D Matplotlib viewer (`viewer_3d.py`).
+- `docs/`: Documentation source files and 2D/3D gallery assets (`docs/assets/gallery/`).
+- `examples/`: Runnable 2D, extruded 3D, and native 3D example scripts plus gallery generators (`generate_gallery.py`, `generate_gallery_3d.py`).
+- `tests/`: Automated test suite covering 2D/3D packing, conforming meshing, visualization, and documentation integrity.
 
 ## Troubleshooting
 

@@ -1,6 +1,7 @@
 # Examples
 
-These scripts show how to generate 2D RVEs, extruded 3D RVEs, and fixed fiber
+These scripts show how to generate 2D RVEs, extruded 3D RVEs, native 3D
+deformable cylinder & rigid irregular NURBS particle RVEs, and fixed fiber
 distributions for mesh convergence studies. Run commands from the repository
 root.
 
@@ -33,6 +34,35 @@ Each standalone 2D script:
 - Places monodisperse, polydisperse, or bimodal fibers.
 - Solves fiber overlap and minimum spacing constraints under `PERIODIC`, `FINITE`, `SYMMETRIC`, or mixed per-edge boundaries.
 - Writes `.msh`, `.vtk`, and `.gif` files in `examples/output/`.
+
+## Native 3D Examples (Deformable Cylinders & Irregular NURBS Particles)
+
+Use these standalone scripts to pack, verify, mesh, and visualize native 3D
+microstructures (Euler-Bernoulli deformable cylinders with fiber misalignment
+and watertight closed irregular NURBS particles):
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/deformable_cylinders_periodic_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/deformable_cylinders_bending_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_periodic_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_mixed_3d.py
+```
+
+To regenerate all 7 3D gallery figures and relaxation GIFs displayed in the root
+`README.md` (`docs/assets/gallery/`):
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/generate_gallery_3d.py
+```
+
+Each standalone native 3D script:
+
+- Exposes a deterministic `build_rve(seed=...)` helper plus a runnable `main()`.
+- Solves 3D overlap resolution (coupled Euler-Bernoulli beam bending + rigid translation for cylinders, or rigid translation + SO(3) quaternion rotation for closed NURBS particles) and verifies clearances independently.
+- Generates a conforming 3D tetrahedral volume mesh (`.msh` and `.vtk`) with physical groups and runs `verify_3d_volume_mesh(..., check_periodicity=True)`.
+- Saves shaded 3D microstructure PNGs and octant-cutaway 3D mesh PNGs into `examples/output/` (plus multi-frame relaxation GIFs in `deformable_cylinders_periodic_3d.py`, `deformable_cylinders_bending_3d.py`, and `nurbs_particles_periodic_3d.py`).
+
+*(Setting `LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg` runs Gmsh and Matplotlib in headless CPU mode with zero GPU vRAM usage.)*
 
 ## Direct 3D RVE Example
 
@@ -220,11 +250,13 @@ MESH_NAME = "periodic_square_rve_3d_h05"
 
 - `.msh`: Gmsh mesh file for importing into MOOSE/libMesh or other solvers.
 - `.vtk`: VTK output for visualization.
-- `.gif`: fiber placement/overlap-solve animation.
+- `.png`: Static 2D/3D microstructure and cutaway volume mesh figures.
+- `.gif`: 2D or 3D packing-relaxation animation.
 - `.npz`: saved NumPy distribution data for remeshing.
 - `.csv`: human-readable fiber coordinates and radii.
 
-The current 3D examples are written for periodic square RVEs with fibers
-extruded along the z direction. The same API can be adapted for other dimensions
-or mesh-refinement settings by changing the constants near the top of each
-script.
+The extruded 3D examples (`periodic_square_rve_3d*.py`) generate periodic square
+RVEs extruded along the z direction, while the native 3D examples
+(`deformable_cylinders_*_3d.py` and `nurbs_particles_*_3d.py`) build full 3D
+box RVEs with curved cylinders or closed irregular NURBS particles and
+conforming tetrahedral volume meshes.

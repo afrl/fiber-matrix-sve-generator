@@ -10,7 +10,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional, Tuple, Union
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -742,4 +743,58 @@ class RigidNURBSPackingRVE3D:
             self.particles,
             self.domain,
             iteration_callback=iteration_callback,
+        )
+
+    def create_mesh(
+        self,
+        mesh_name: str = "RigidNURBSRVE3D",
+        **kwargs: Any,
+    ) -> "Mesh3DResult":
+        """Generate a conforming 3D volume mesh for the initialized NURBS particle RVE."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before create_mesh().")
+        from fiber_matrix.meshing.gmsh_mesher_3d_packing import RigidNURBSMesher3D
+
+        return RigidNURBSMesher3D(mesh_name).create_mesh(
+            self.particles, self.domain, **kwargs
+        )
+
+    def draw(self, **kwargs: Any) -> Tuple[Any, Any]:
+        """Draw the 3D rigid NURBS particle microstructure."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before draw().")
+        from fiber_matrix.visualization.plotting_3d import draw_nurbs_particles_3d
+
+        return draw_nurbs_particles_3d(self.particles, self.domain, **kwargs)
+
+    def animate(
+        self,
+        output_path: Union[str, Path],
+        *,
+        solve_kwargs: Optional[Dict[str, Any]] = None,
+        **gif_kwargs: Any,
+    ) -> Tuple[NURBSPackingResult, Path]:
+        """Solve the RVE while recording and exporting a 3D relaxation GIF."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before animate().")
+        from fiber_matrix.visualization.animation_3d import animate_nurbs_packing_3d
+
+        return animate_nurbs_packing_3d(
+            self, output_path, solve_kwargs=solve_kwargs, **gif_kwargs
+        )
+
+    def create_viewer(
+        self,
+        *,
+        show: bool = False,
+        block: bool = True,
+        **kwargs: Any,
+    ) -> "InteractiveViewer3D":
+        """Create an interactive 3D viewer for the initialized NURBS particle RVE."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before create_viewer().")
+        from fiber_matrix.visualization.viewer_3d import create_nurbs_viewer_3d
+
+        return create_nurbs_viewer_3d(
+            self.particles, self.domain, show=show, block=block, **kwargs
         )

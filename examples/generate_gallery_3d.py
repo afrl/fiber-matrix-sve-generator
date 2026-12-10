@@ -1,0 +1,652 @@
+"""Generates the 3D microstructure & conforming FE mesh gallery for README.md.
+
+Reproducibly builds all four standalone 3D examples (both Euler-Bernoulli
+deformable cylinder packing and rigid closed irregular NURBS particle packing),
+verifies packing clearances and conforming 3D tetrahedral volume meshes, and
+exports all 7 gallery assets into ``docs/assets/gallery/``.
+
+Run from the repository root (headless / 0 MiB GPU vRAM):
+    LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/generate_gallery_3d.py
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Dict, List, Tuple
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, REPO_ROOT.as_posix())
+
+from examples import (
+    deformable_cylinders_bending_3d,
+    deformable_cylinders_periodic_3d,
+    nurbs_particles_mixed_3d,
+    nurbs_particles_periodic_3d,
+)
+from fiber_matrix import (
+    BoundaryType,
+    Mesh3DPlotData,
+    Mesh3DQualityReport,
+    draw_cylinders_3d,
+    draw_mesh_3d,
+    draw_nurbs_particles_3d,
+    load_3d_mesh_for_plotting,
+    verify_3d_volume_mesh,
+    verify_cylinder_packing,
+    verify_nurbs_packing_independent,
+)
+
+
+BOUNDARY_LEGEND_STYLE = {
+    BoundaryType.PERIODIC: ("#16a34a", "--", "Periodic Boundary"),
+    BoundaryType.FINITE: ("#dc2626", "-", "Finite Wall Boundary"),
+    BoundaryType.SYMMETRIC: ("#7c3aed", "-.", "Symmetry Plane"),
+}
+
+
+def _boundary_legend_handles(domain: Any) -> List[Any]:
+    seen = {b.type for b in domain.boundaries}
+    handles: List[Any] = []
+    for bt in (BoundaryType.PERIODIC, BoundaryType.FINITE, BoundaryType.SYMMETRIC):
+        if bt in seen:
+            col, ls, lbl = BOUNDARY_LEGEND_STYLE[bt]
+            handles.append(Line2D([0], [0], color=col, lw=2.0, ls=ls, label=lbl))
+    return handles
+
+
+def _offset_colorbar(fig: Any, ax: Any, dx: float = 0.032) -> None:
+    """Shift a managed colorbar rightwards so 3D Z-axis labels never clip against it."""
+    cbar = getattr(ax, "_fm_colorbar", None)
+    if cbar is None:
+        return
+    fig.canvas.draw()
+    pos = cbar.ax.get_position()
+    cbar.ax.set_position([pos.x0 + dx, pos.y0, pos.width, pos.height])
+
+
+def _format_periodic_badge(domain: Any, quality: Mesh3DQualityReport) -> str:
+    axes = [
+        ax_name
+        for ax_name, is_per in zip(("X", "Y", "Z"), domain.periodic_axes)
+        if is_per
+    ]
+    if not axes:
+        return "Conformal Interface Verified"
+    axis_str = "/".join(axes)
+    status = "Verified" if quality.periodicity_passed else "Failed"
+    return f"{axis_str} Periodic Nodes {status}"
+
+
+def _render_cylinder_card(
+    *,
+    rve: Any,
+    result: Any,
+    mesh_data: Mesh3DPlotData,
+    quality: Mesh3DQualityReport,
+    title: str,
+    subtitle: str,
+    color_by: str,
+    cmap: str,
+    show_centerlines: bool,
+    inclusion_color: str,
+    elev: float,
+    azim: float,
+    out_path: Path,
+) -> None:
+    fig = plt.figure(figsize=(13.8, 6.5), facecolor="#ffffff")
+    gs = fig.add_gridspec(
+        1, 2, width_ratios=[1.12, 1.0], left=0.02, right=0.98, top=0.82, bottom=0.10, wspace=0.10
+    )
+    ax_geo = fig.add_subplot(gs[0, 0], projection="3d")
+    ax_mesh = fig.add_subplot(gs[0, 1], projection="3d")
+
+    draw_cylinders_3d(
+        rve.cylinders,
+        rve.domain,
+        fig=fig,
+        ax=ax_geo,
+        show_periodic_ghosts=True,
+        show_centerlines=show_centerlines,
+        show_domain_box=True,
+        color_by=color_by,
+        cmap=cmap,
+        ring_points=18,
+        axial_samples=28,
+        elev=elev,
+        azim=azim,
+        show_colorbar=True,
+        title=(
+            f"3D Microstructure ({len(rve.cylinders)} fibers, solved in {result.iterations} iters)\n"
+            f"max defl={result.max_deflection:.2f} | mean misalignment={result.mean_misalignment_deg:.1f}°"
+        ),
+    )
+    ax_geo.title.set_fontsize(9.8)
+    ax_geo.title.set_fontweight("bold")
+    ax_geo.title.set_color("#1e293b")
+    ax_geo.tick_params(labelsize=8)
+    _offset_colorbar(fig, ax_geo, dx=0.025)
+
+    per_badge = _format_periodic_badge(rve.domain, quality)
+    draw_mesh_3d(
+        mesh_data,
+        fig=fig,
+        ax=ax_mesh,
+        cutaway="octant",
+        cut_fraction=0.52,
+        clip_inclusions=False,
+        show_wireframe=True,
+        matrix_color="#cbd5e1",
+        inclusion_color=inclusion_color,
+        edge_linewidth=0.22,
+        elev=elev,
+        azim=azim,
+        title=(
+            f"Conforming 3D Mesh ({quality.num_nodes:,} nodes, {quality.num_elements:,} tets, "
+            f"VF={quality.mesh_volume_fraction * 100:.1f}%)\n{per_badge}"
+        ),
+    )
+    ax_mesh.title.set_fontsize(9.8)
+    ax_mesh.title.set_fontweight("bold")
+    ax_mesh.title.set_color("#1e293b")
+    ax_mesh.tick_params(labelsize=8)
+
+    handles = _boundary_legend_handles(rve.domain) + [
+        mpatches.Patch(facecolor="#64748b", alpha=0.30, label="Periodic Ghost Images"),
+        mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
+        mpatches.Patch(facecolor=inclusion_color, edgecolor="#0f172a", label="Fiber Tetrahedra"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.015),
+        ncol=len(handles),
+        fontsize=8.5,
+        framealpha=0.96,
+        edgecolor="#cbd5e1",
+    )
+
+    fig.suptitle(
+        f"{title} — {subtitle}",
+        fontsize=13.2,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.96,
+    )
+    fig.savefig(str(out_path), dpi=180, bbox_inches="tight", facecolor="#ffffff")
+    plt.close(fig)
+
+
+def _render_nurbs_card(
+    *,
+    rve: Any,
+    result: Any,
+    mesh_data: Mesh3DPlotData,
+    quality: Mesh3DQualityReport,
+    title: str,
+    subtitle: str,
+    color_by: str,
+    cmap: str,
+    inclusion_color: str,
+    elev: float,
+    azim: float,
+    out_path: Path,
+) -> None:
+    show_cbar = color_by in ("sphericity", "volume")
+    fig = plt.figure(figsize=(13.8, 6.5), facecolor="#ffffff")
+    gs = fig.add_gridspec(
+        1,
+        2,
+        width_ratios=[1.16 if show_cbar else 1.0, 1.0],
+        left=0.02,
+        right=0.98,
+        top=0.82,
+        bottom=0.10,
+        wspace=0.14 if show_cbar else 0.10,
+    )
+    ax_geo = fig.add_subplot(gs[0, 0], projection="3d")
+    ax_mesh = fig.add_subplot(gs[0, 1], projection="3d")
+
+    draw_nurbs_particles_3d(
+        rve.particles,
+        rve.domain,
+        fig=fig,
+        ax=ax_geo,
+        show_periodic_ghosts=True,
+        show_domain_box=True,
+        color_by=color_by,
+        cmap=cmap,
+        num_u=18,
+        num_v=28,
+        elev=elev,
+        azim=azim,
+        show_colorbar=show_cbar,
+        title=(
+            f"3D Microstructure ({len(rve.particles)} NURBS particles, solved in {result.iterations} iters)\n"
+            f"SO(3) rotation={result.total_rotation_rad:.2f} rad | rigidity verified"
+        ),
+    )
+    ax_geo.title.set_fontsize(9.8)
+    ax_geo.title.set_fontweight("bold")
+    ax_geo.title.set_color("#1e293b")
+    ax_geo.tick_params(labelsize=8)
+    if show_cbar:
+        _offset_colorbar(fig, ax_geo, dx=0.052)
+
+    per_badge = _format_periodic_badge(rve.domain, quality)
+    draw_mesh_3d(
+        mesh_data,
+        fig=fig,
+        ax=ax_mesh,
+        cutaway="octant",
+        cut_fraction=0.52,
+        clip_inclusions=False,
+        show_wireframe=True,
+        matrix_color="#cbd5e1",
+        inclusion_color=inclusion_color,
+        edge_linewidth=0.20,
+        elev=elev,
+        azim=azim,
+        title=(
+            f"Conforming 3D Mesh ({quality.num_nodes:,} nodes, {quality.num_elements:,} tets, "
+            f"VF={quality.mesh_volume_fraction * 100:.1f}%)\n{per_badge}"
+        ),
+    )
+    ax_mesh.title.set_fontsize(9.8)
+    ax_mesh.title.set_fontweight("bold")
+    ax_mesh.title.set_color("#1e293b")
+    ax_mesh.tick_params(labelsize=8)
+
+    handles = _boundary_legend_handles(rve.domain) + [
+        mpatches.Patch(facecolor="#64748b", alpha=0.30, label="Periodic Ghost Images"),
+        mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
+        mpatches.Patch(facecolor=inclusion_color, edgecolor="#0f172a", label="Particle Tetrahedra"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.015),
+        ncol=len(handles),
+        fontsize=8.5,
+        framealpha=0.96,
+        edgecolor="#cbd5e1",
+    )
+
+    fig.suptitle(
+        f"{title} — {subtitle}",
+        fontsize=13.2,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.96,
+    )
+    fig.savefig(str(out_path), dpi=180, bbox_inches="tight", facecolor="#ffffff")
+    plt.close(fig)
+
+
+def _render_overview_grid(
+    *,
+    cyl_rve: Any,
+    cyl_res: Any,
+    cyl_mesh: Mesh3DPlotData,
+    cyl_qual: Mesh3DQualityReport,
+    nurbs_rve: Any,
+    nurbs_res: Any,
+    nurbs_mesh: Mesh3DPlotData,
+    nurbs_qual: Mesh3DQualityReport,
+    out_path: Path,
+) -> None:
+    """Render a 2x2 overview showcasing both 3D modes: microstructures + conforming meshes."""
+    fig = plt.figure(figsize=(14.0, 11.6), facecolor="#ffffff")
+    gs = fig.add_gridspec(
+        2,
+        2,
+        width_ratios=[1.10, 1.0],
+        left=0.02,
+        right=0.98,
+        top=0.895,
+        bottom=0.06,
+        hspace=0.20,
+        wspace=0.10,
+    )
+
+    ax_tl = fig.add_subplot(gs[0, 0], projection="3d")
+    ax_tr = fig.add_subplot(gs[0, 1], projection="3d")
+    ax_bl = fig.add_subplot(gs[1, 0], projection="3d")
+    ax_br = fig.add_subplot(gs[1, 1], projection="3d")
+
+    draw_cylinders_3d(
+        cyl_rve.cylinders,
+        cyl_rve.domain,
+        fig=fig,
+        ax=ax_tl,
+        show_periodic_ghosts=True,
+        show_centerlines=True,
+        show_domain_box=True,
+        color_by="deflection",
+        cmap="plasma",
+        ring_points=18,
+        axial_samples=28,
+        elev=22.0,
+        azim=-50.0,
+        show_colorbar=True,
+        title=(
+            f"Deformable Cylinders (Euler-Bernoulli Bending)\n"
+            f"{len(cyl_rve.cylinders)} fibers | max defl={cyl_res.max_deflection:.2f} | "
+            f"mean bend={cyl_res.mean_max_bending_angle_deg:.1f}°"
+        ),
+    )
+
+    draw_mesh_3d(
+        cyl_mesh,
+        fig=fig,
+        ax=ax_tr,
+        cutaway="octant",
+        cut_fraction=0.52,
+        clip_inclusions=False,
+        show_wireframe=True,
+        matrix_color="#cbd5e1",
+        inclusion_color="#2563eb",
+        edge_linewidth=0.20,
+        elev=22.0,
+        azim=-50.0,
+        title=(
+            f"Conforming 3D Curved-Fiber Volume Mesh\n"
+            f"{cyl_qual.num_elements:,} tets | VF={cyl_qual.mesh_volume_fraction * 100:.1f}% | "
+            f"X/Y Periodic Verified"
+        ),
+    )
+
+    draw_nurbs_particles_3d(
+        nurbs_rve.particles,
+        nurbs_rve.domain,
+        fig=fig,
+        ax=ax_bl,
+        show_periodic_ghosts=True,
+        show_domain_box=True,
+        color_by="index",
+        num_u=18,
+        num_v=28,
+        elev=24.0,
+        azim=-52.0,
+        show_colorbar=False,
+        title=(
+            f"Rigid Closed Irregular NURBS Particles (3-Axis Periodic)\n"
+            f"{len(nurbs_rve.particles)} distinct genus-0 shapes | "
+            f"SO(3) rot={nurbs_res.total_rotation_rad:.2f} rad"
+        ),
+    )
+
+    draw_mesh_3d(
+        nurbs_mesh,
+        fig=fig,
+        ax=ax_br,
+        cutaway="octant",
+        cut_fraction=0.52,
+        clip_inclusions=False,
+        show_wireframe=True,
+        matrix_color="#cbd5e1",
+        inclusion_color="#ea580c",
+        edge_linewidth=0.20,
+        elev=24.0,
+        azim=-52.0,
+        title=(
+            f"Conforming 3D Irregular NURBS Volume Mesh\n"
+            f"{nurbs_qual.num_elements:,} tets | VF={nurbs_qual.mesh_volume_fraction * 100:.1f}% | "
+            f"X/Y/Z Periodic Verified"
+        ),
+    )
+
+    for ax in (ax_tl, ax_tr, ax_bl, ax_br):
+        ax.title.set_fontsize(10.0)
+        ax.title.set_fontweight("bold")
+        ax.title.set_color("#1e293b")
+        ax.tick_params(labelsize=8)
+    _offset_colorbar(fig, ax_tl, dx=0.024)
+
+    handles = [
+        Line2D([0], [0], color="#16a34a", lw=2.0, ls="--", label="Periodic Boundary"),
+        Line2D([0], [0], color="#dc2626", lw=2.0, ls="-", label="Finite Wall Boundary"),
+        mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
+        mpatches.Patch(facecolor="#2563eb", edgecolor="#0f172a", label="Fiber Tetrahedra"),
+        mpatches.Patch(facecolor="#ea580c", edgecolor="#0f172a", label="NURBS Particle Tetrahedra"),
+    ]
+    fig.legend(
+        handles=handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.012),
+        ncol=len(handles),
+        fontsize=9.0,
+        framealpha=0.96,
+        edgecolor="#cbd5e1",
+    )
+
+    fig.suptitle(
+        "Fiber-Matrix SVE Generator — 3D Microstructure & Conforming Volume Mesh Gallery",
+        fontsize=15.0,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.972,
+    )
+    fig.savefig(str(out_path), dpi=180, bbox_inches="tight", facecolor="#ffffff")
+    plt.close(fig)
+
+
+def main() -> None:
+    gallery_dir = REPO_ROOT / "docs" / "assets" / "gallery"
+    gallery_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. 3D Periodic Misaligned Deformable Cylinders
+        print("[1/4] Building 3D periodic misaligned deformable cylinders...")
+        rve_c1 = deformable_cylinders_periodic_3d.build_rve()
+        res_c1 = rve_c1.solve(**deformable_cylinders_periodic_3d.SOLVE_KWARGS)
+        vrep_c1 = verify_cylinder_packing(
+            rve_c1.cylinders,
+            rve_c1.domain,
+            min_gap=deformable_cylinders_periodic_3d.SOLVE_KWARGS["min_spacing_ratio"] * 2.0,
+        )
+        assert res_c1.converged and vrep_c1.passed, f"Case 1 failed: {res_c1}, {vrep_c1}"
+
+        mres_c1 = rve_c1.create_mesh(
+            mesh_name=os.path.join(tmpdir, "cylinders_periodic"),
+            **deformable_cylinders_periodic_3d.MESH_KWARGS,
+        )
+        qual_c1 = verify_3d_volume_mesh(mres_c1.msh_path, rve_c1.domain, check_periodicity=True)
+        assert qual_c1.passed, f"Case 1 mesh failed: {qual_c1}"
+        mdata_c1 = load_3d_mesh_for_plotting(mres_c1.msh_path)
+
+        c1_png = gallery_dir / "cylinders_3d_periodic_misaligned.png"
+        _render_cylinder_card(
+            rve=rve_c1,
+            result=res_c1,
+            mesh_data=mdata_c1,
+            quality=qual_c1,
+            title="3D Periodic Misaligned Deformable Cylinders",
+            subtitle="3-axis periodic box with Euler-Bernoulli contact relaxation (VF = 18%, 8 fibers)",
+            color_by="misalignment",
+            cmap="viridis",
+            show_centerlines=False,
+            inclusion_color="#2563eb",
+            elev=24.0,
+            azim=-52.0,
+            out_path=c1_png,
+        )
+        print(f"  Saved {c1_png.relative_to(REPO_ROOT)}")
+
+        # 2. 3D Mixed-Boundary Euler-Bernoulli Fiber Bending + Cylinder Relaxation GIF
+        print("[2/4] Building 3D finite/mixed Euler-Bernoulli fiber bending + relaxation GIF...")
+        rve_c2 = deformable_cylinders_bending_3d.build_rve()
+        cyl_gif = gallery_dir / "cylinders_3d_relaxation.gif"
+        res_c2, _ = rve_c2.animate(
+            cyl_gif,
+            solve_kwargs=deformable_cylinders_bending_3d.SOLVE_KWARGS,
+            sample_every=4,
+            max_frames=28,
+            duration_ms=155,
+            hold_final_frames=6,
+            figsize=(6.8, 5.6),
+            dpi=120,
+            orbit_deg=24.0,
+            elev=22.0,
+            azim=-50.0,
+            show_periodic_ghosts=True,
+            color_by="deflection",
+            ring_points=14,
+            axial_samples=20,
+        )
+        vrep_c2 = verify_cylinder_packing(
+            rve_c2.cylinders,
+            rve_c2.domain,
+            min_gap=deformable_cylinders_bending_3d.SOLVE_KWARGS["min_spacing_ratio"] * 2.0,
+        )
+        assert res_c2.converged and vrep_c2.passed, f"Case 2 failed: {res_c2}, {vrep_c2}"
+        print(f"  Saved {cyl_gif.relative_to(REPO_ROOT)}")
+
+        mres_c2 = rve_c2.create_mesh(
+            mesh_name=os.path.join(tmpdir, "cylinders_bending"),
+            **deformable_cylinders_bending_3d.MESH_KWARGS,
+        )
+        qual_c2 = verify_3d_volume_mesh(mres_c2.msh_path, rve_c2.domain, check_periodicity=True)
+        assert qual_c2.passed, f"Case 2 mesh failed: {qual_c2}"
+        mdata_c2 = load_3d_mesh_for_plotting(mres_c2.msh_path)
+
+        c2_png = gallery_dir / "cylinders_3d_finite_bending.png"
+        _render_cylinder_card(
+            rve=rve_c2,
+            result=res_c2,
+            mesh_data=mdata_c2,
+            quality=qual_c2,
+            title="3D Euler-Bernoulli Fiber Bending (Mixed Boundaries)",
+            subtitle="X/Y periodic + finite Z walls with pronounced beam curvature (VF = 20%, 9 fibers)",
+            color_by="deflection",
+            cmap="plasma",
+            show_centerlines=True,
+            inclusion_color="#2563eb",
+            elev=22.0,
+            azim=-50.0,
+            out_path=c2_png,
+        )
+        print(f"  Saved {c2_png.relative_to(REPO_ROOT)}")
+
+        # 3. 3D Periodic Closed Irregular NURBS Particles + NURBS Relaxation GIF
+        print("[3/4] Building 3D periodic irregular NURBS particles + relaxation GIF...")
+        rve_n1 = nurbs_particles_periodic_3d.build_rve()
+        sigs_n1 = [p.shape.rigidity_signature() for p in rve_n1.particles]
+        nurbs_gif = gallery_dir / "nurbs_3d_relaxation.gif"
+        res_n1, _ = rve_n1.animate(
+            nurbs_gif,
+            solve_kwargs=nurbs_particles_periodic_3d.SOLVE_KWARGS,
+            sample_every=1,
+            max_frames=26,
+            duration_ms=165,
+            hold_final_frames=6,
+            figsize=(6.8, 5.6),
+            dpi=120,
+            orbit_deg=24.0,
+            elev=24.0,
+            azim=-52.0,
+            show_periodic_ghosts=True,
+            color_by="index",
+            num_u=14,
+            num_v=22,
+        )
+        vrep_n1 = verify_nurbs_packing_independent(
+            rve_n1.particles,
+            rve_n1.domain,
+            min_gap=nurbs_particles_periodic_3d.SOLVE_KWARGS["min_spacing_ratio"] * 2.0,
+            initial_signatures=sigs_n1,
+        )
+        assert res_n1.converged and vrep_n1.passed, f"Case 3 failed: {res_n1}, {vrep_n1}"
+        print(f"  Saved {nurbs_gif.relative_to(REPO_ROOT)}")
+
+        mres_n1 = rve_n1.create_mesh(
+            mesh_name=os.path.join(tmpdir, "nurbs_periodic"),
+            **nurbs_particles_periodic_3d.MESH_KWARGS,
+        )
+        qual_n1 = verify_3d_volume_mesh(mres_n1.msh_path, rve_n1.domain, check_periodicity=True)
+        assert qual_n1.passed, f"Case 3 mesh failed: {qual_n1}"
+        mdata_n1 = load_3d_mesh_for_plotting(mres_n1.msh_path)
+
+        n1_png = gallery_dir / "nurbs_3d_periodic_particles.png"
+        _render_nurbs_card(
+            rve=rve_n1,
+            result=res_n1,
+            mesh_data=mdata_n1,
+            quality=qual_n1,
+            title="3D Periodic Closed Irregular NURBS Particles",
+            subtitle="3-axis periodic watertight genus-0 NURBS shapes with SO(3) relaxation (VF = 16%, 6 particles)",
+            color_by="index",
+            cmap="turbo",
+            inclusion_color="#ea580c",
+            elev=24.0,
+            azim=-52.0,
+            out_path=n1_png,
+        )
+        print(f"  Saved {n1_png.relative_to(REPO_ROOT)}")
+
+        # 4. 3D Mixed-Boundary Triaxial NURBS Particles
+        print("[4/4] Building 3D mixed-boundary triaxial NURBS particles...")
+        rve_n2 = nurbs_particles_mixed_3d.build_rve()
+        sigs_n2 = [p.shape.rigidity_signature() for p in rve_n2.particles]
+        res_n2 = rve_n2.solve(**nurbs_particles_mixed_3d.SOLVE_KWARGS)
+        vrep_n2 = verify_nurbs_packing_independent(
+            rve_n2.particles,
+            rve_n2.domain,
+            min_gap=nurbs_particles_mixed_3d.SOLVE_KWARGS["min_spacing_ratio"] * 2.0,
+            wall_clearance=nurbs_particles_mixed_3d.SOLVE_KWARGS["wall_clearance"],
+            initial_signatures=sigs_n2,
+        )
+        assert res_n2.converged and vrep_n2.passed, f"Case 4 failed: {res_n2}, {vrep_n2}"
+
+        mres_n2 = rve_n2.create_mesh(
+            mesh_name=os.path.join(tmpdir, "nurbs_mixed"),
+            **nurbs_particles_mixed_3d.MESH_KWARGS,
+        )
+        qual_n2 = verify_3d_volume_mesh(mres_n2.msh_path, rve_n2.domain, check_periodicity=True)
+        assert qual_n2.passed, f"Case 4 mesh failed: {qual_n2}"
+        mdata_n2 = load_3d_mesh_for_plotting(mres_n2.msh_path)
+
+        n2_png = gallery_dir / "nurbs_3d_mixed_boundary.png"
+        _render_nurbs_card(
+            rve=rve_n2,
+            result=res_n2,
+            mesh_data=mdata_n2,
+            quality=qual_n2,
+            title="3D Mixed-Boundary Triaxial NURBS Particles",
+            subtitle="X/Y periodic + finite Z walls with custom irregular descriptors (VF = 15%, 7 particles)",
+            color_by="sphericity",
+            cmap="turbo",
+            inclusion_color="#0d9488",
+            elev=22.0,
+            azim=-50.0,
+            out_path=n2_png,
+        )
+        print(f"  Saved {n2_png.relative_to(REPO_ROOT)}")
+
+        # 5. 2x2 Gallery Overview Grid (both 3D modes: microstructures + conforming meshes)
+        overview_png = gallery_dir / "gallery_3d_overview.png"
+        _render_overview_grid(
+            cyl_rve=rve_c2,
+            cyl_res=res_c2,
+            cyl_mesh=mdata_c2,
+            cyl_qual=qual_c2,
+            nurbs_rve=rve_n1,
+            nurbs_res=res_n1,
+            nurbs_mesh=mdata_n1,
+            nurbs_qual=qual_n1,
+            out_path=overview_png,
+        )
+        print(f"Saved 3D gallery overview: {overview_png.relative_to(REPO_ROOT)}")
+
+
+if __name__ == "__main__":
+    main()
