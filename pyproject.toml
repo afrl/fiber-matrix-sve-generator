@@ -38,4 +38,6 @@ where = ["."]
 include = ["fiber_matrix*"]
 
 [project.urls]
-"Source" = "https://gitlab.dle.afrl.af.mil:rx/mesh-generation/fiber-matrix-sve-generator.git"
+"Homepage" = "https://github.com/afrl/fiber-matrix-sve-generator"
+"Source" = "https://github.com/afrl/fiber-matrix-sve-generator"
+"Documentation" = "https://afrl.github.io/fiber-matrix-sve-generator/"

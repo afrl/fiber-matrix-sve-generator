@@ -1,9 +1,10 @@
 # 3D RVE Meshing
 
-The 3D workflow extrudes a periodic 2D fiber/matrix RVE into a volume mesh.
-The main entry point is `FiberRVE.create_3d_mesh`.
+`fiber_matrix` supports both extruded 3D RVE meshing from 2D microstructures and native 3D conforming volume meshing for 3D deformable cylinders and 3D rigid closed irregular NURBS particles.
 
-## Basic 3D Mesh
+## Extruded 3D Mesh (from 2D RVE)
+
+The extruded 3D workflow extrudes a periodic 2D fiber/matrix RVE into a volume mesh via `FiberRVE.create_3d_mesh`:
 
 ```python
 rve.create_3d_mesh(
@@ -25,9 +26,30 @@ rve.create_3d_mesh(
 )
 ```
 
+## Native 3D Conforming Meshes (Cylinders & NURBS Particles)
+
+Both `DeformableCylinderRVE3D.create_mesh(...)` (`DeformableCylinderMesher3D`) and `RigidNURBSPackingRVE3D.create_mesh(...)` (`RigidNURBSMesher3D`) build conforming 3D tetrahedral meshes via GMSH OpenCASCADE boolean fragmentation and can be independently verified with `verify_3d_volume_mesh`:
+
+```python
+from fiber_matrix import verify_3d_volume_mesh
+
+mesh_result = rve.create_mesh(
+    mesh_name="native_3d_rve",
+    mesh_size_factor=0.5,
+    check_periodicity=True,
+    surface_groups=True,
+    interface_group=True,
+    anchor_node_groups=True,
+)
+quality = verify_3d_volume_mesh(
+    mesh_result.msh_path, rve.domain, check_periodicity=True
+)
+assert quality.passed and quality.conformal_interface and quality.periodicity_passed
+```
+
 ## Physical Groups
 
-The 3D meshes always include volume groups named `Matrix` and `Fibers`.
+The 3D meshes always include volume groups named `Matrix` and `Fibers` (or `Particles` for NURBS packings, customizable via `inclusion_group_name`).
 
 When `surface_groups=True`, material-specific side groups are created:
 
@@ -37,6 +59,8 @@ Matrix_Top     Matrix_Front    Matrix_Back
 Fibers_Left    Fibers_Right    Fibers_Bottom
 Fibers_Top     Fibers_Front    Fibers_Back
 ```
+
+(For NURBS particle meshes, `Particles_*` replaces `Fibers_*`.)
 
 When `anchor_node_groups=True`, three 0D physical groups are created for
 mechanical constraints:
@@ -55,19 +79,15 @@ material-specific groups in the input file when a whole-composite face is needed
 
 Set `uniform_mesh=False` to enable separate sizing controls:
 
-- `fiber_mesh_size`: fine size near fiber/matrix interfaces.
+- `fiber_mesh_size` (or `particle_mesh_size`): fine size near inclusion/matrix interfaces.
 - `matrix_mesh_size`: coarse size away from refinement bands.
 - `boundary_mesh_size`: fine size near exterior domain boundaries.
 - `interface_refinement_distance`: width of the interface refinement band.
 - `boundary_refinement_distance`: width of the exterior boundary refinement band.
 
-The non-uniform mode adds refinement partitions before meshing, which gives Gmsh
-real geometric locations where the mesh can transition from fine to coarse while
-preserving periodic matching.
-
 ## Fixed Distribution Workflow
 
-For mesh convergence studies, use:
+For extruded 3D mesh convergence studies, use:
 
 ```bash
 python examples/periodic_square_rve_3d_save_distribution.py

@@ -442,9 +442,11 @@ Native 3D conforming meshes (`DeformableCylinderMesher3D` and `RigidNURBSMesher3
 
 ## Documentation
 
-Full API documentation is published at:
+Full API documentation is published on GitHub Pages at:
 
-https://uta-dasp.github.io/Fiber-Matrix-SVE-Generator/
+https://afrl.github.io/fiber-matrix-sve-generator/
+
+Source repository: https://github.com/afrl/fiber-matrix-sve-generator
 
 You can also build and view it locally:
 

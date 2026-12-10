@@ -1,7 +1,25 @@
 # Models
 
-## Boundary
+## 2D Boundary
 ::: fiber_matrix.models.boundary
 
-## Fiber
+## 2D Fiber
 ::: fiber_matrix.models.fiber
+
+## 3D Box Domain & Boundaries
+::: fiber_matrix.models.boundary_3d
+
+## Euler-Bernoulli Beam Theory
+::: fiber_matrix.models.beam
+
+## 3D Deformable Cylinders
+::: fiber_matrix.models.cylinder_3d
+
+## Closed NURBS Surfaces
+::: fiber_matrix.models.nurbs
+
+## Irregular NURBS Particle Generator
+::: fiber_matrix.models.nurbs_generator
+
+## 3D Rigid NURBS Particles
+::: fiber_matrix.models.rigid_particle_3d

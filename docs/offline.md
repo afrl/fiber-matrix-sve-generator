@@ -1,5 +1,11 @@
 # Offline And GitHub Pages Documentation
 
+Published documentation for this repository is hosted on AFRL GitHub Pages:
+
+https://afrl.github.io/fiber-matrix-sve-generator/
+
+Source repository: https://github.com/afrl/fiber-matrix-sve-generator
+
 `build_docs.py` supports both a live preview server and a static offline build.
 
 ## Live Preview
@@ -23,16 +29,17 @@ relative links, so it can be opened locally from:
 site/index.html
 ```
 
-The same `site/` directory is also deployable to GitHub Pages.
+The same `site/` directory is also deployed to GitHub Pages.
 
 ## GitHub Pages Deployment
 
-One simple deployment path is:
+Pushes to `main` automatically build and deploy the MkDocs site to
+`https://afrl.github.io/fiber-matrix-sve-generator/` via the GitHub Actions
+workflow at `.github/workflows/docs.yml`.
+
+You can also deploy manually with:
 
 ```bash
 python build_docs.py --offline
 python -m mkdocs gh-deploy
 ```
-
-Alternatively, upload the generated `site/` directory as a GitHub Pages artifact
-or publish it from a deployment branch.

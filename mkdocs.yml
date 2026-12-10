@@ -1,4 +1,7 @@
-site_name: Fiber Matrix SVE
+site_name: Fiber Matrix SVE Generator
+site_url: https://afrl.github.io/fiber-matrix-sve-generator/
+repo_url: https://github.com/afrl/fiber-matrix-sve-generator
+repo_name: afrl/fiber-matrix-sve-generator
 use_directory_urls: false
 theme:
   name: material
@@ -22,9 +25,9 @@ nav:
   - Home: index.md
   - 3D RVE Meshing: 3d_meshing.md
   - API Reference:
-    - RVE Interface: api/rve.md
+    - 2D RVE Interface: api/rve.md
     - Models: api/models.md
-    - Generation: api/generation.md
+    - Generation & Packing: api/generation.md
     - 2D Meshing: api/meshing.md
     - 3D Meshing: api/meshing_3d.md
     - Visualization: api/visualization.md
