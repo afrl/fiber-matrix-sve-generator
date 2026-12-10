@@ -332,8 +332,10 @@ class DeformableCylinderPackingSolver3D:
         shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < 1e-15
 
         omega_bend = self.bending_relaxation
-        omega_rigid = 0.65
+        omega_rigid = 0.95
         mu_rigid = self.rigid_mobility
+        rigid_momentum = 0.80
+        rigid_vel = np.zeros((n_cyl, 3), dtype=np.float64)
 
         clean_passes = 0
         converged = False
@@ -365,14 +367,16 @@ class DeformableCylinderPackingSolver3D:
                 np.full(c.beam.num_elements, np.inf, dtype=np.float64) for c in cyl_list
             ]
 
-            # Collect active contacts before applying normalized increments.
-            # Pair contact tuple: (i, j, s_i, s_j, normal_j_to_i, delta, unif_i, unif_j, is_self)
+            # Collect active contacts grouped by obstacle (pair or wall) so every active
+            # neighbor/wall gets balanced weight 1 / obstacle_counts[i] rather than diluting
+            # localized contacts by multi-segment contacts from other neighbors.
+            # Pair contact tuple: (i, j, s_i, s_j, normal_j_to_i, delta, unif_i, unif_j, m_pair, is_self)
             pair_contacts: List[
-                Tuple[int, int, float, float, np.ndarray, float, float, float, bool]
+                Tuple[int, int, float, float, np.ndarray, float, float, float, int, bool]
             ] = []
-            # Wall contact tuple: (i, s_i, inward_normal, delta, unif_i)
-            wall_contacts: List[Tuple[int, float, np.ndarray, float, float]] = []
-            contact_counts = np.zeros(n_cyl, dtype=np.int64)
+            # Wall contact tuple: (i, s_i, inward_normal, delta, unif_i, m_wall)
+            wall_contacts: List[Tuple[int, float, np.ndarray, float, float, int]] = []
+            obstacle_counts = np.zeros(n_cyl, dtype=np.int64)
 
             max_overlap = 0.0
             max_bviol = 0.0
@@ -472,6 +476,7 @@ class DeformableCylinderPackingSolver3D:
                                 if dist_mat[ei, ej] < thresh:
                                     selected_pairs.add((ei, ej))
 
+                        pair_entries = []
                         for ei, ej in selected_pairs:
                             d_val = float(dist_mat[ei, ej])
                             delta = thresh - d_val
@@ -483,14 +488,30 @@ class DeformableCylinderPackingSolver3D:
                                 normal = _fallback_unit_normal(ci.direction, i, j)
                             s_i = (ei + float(u_mat[ei, ej])) * seg_len_i
                             s_j = (ej + float(v_mat[ei, ej])) * seg_len_j
-                            pair_contacts.append(
-                                (i, j, s_i, s_j, normal, delta, unif_i, unif_j, is_self)
-                            )
-                            contact_counts[i] += 1
+                            pair_entries.append((s_i, s_j, normal, delta))
+
+                        m_pair = len(pair_entries)
+                        if m_pair > 0:
+                            obstacle_counts[i] += 1
                             if is_self:
-                                contact_counts[i] += 1
+                                obstacle_counts[i] += 1
                             else:
-                                contact_counts[j] += 1
+                                obstacle_counts[j] += 1
+                            for s_i, s_j, normal, delta in pair_entries:
+                                pair_contacts.append(
+                                    (
+                                        i,
+                                        j,
+                                        s_i,
+                                        s_j,
+                                        normal,
+                                        delta,
+                                        unif_i,
+                                        unif_j,
+                                        m_pair,
+                                        is_self,
+                                    )
+                                )
 
             # 3. FINITE and SYMMETRIC boundary checks.
             for i, c in enumerate(cyl_list):
@@ -523,18 +544,21 @@ class DeformableCylinderPackingSolver3D:
 
                     viols = solver_target - sd
                     hit_indices = np.nonzero(viols > 0.0)[0]
-                    unif_wall = max(0.0, float(np.min(viols))) if mu_rigid > 0.0 else 0.0
-                    for idx_pt in hit_indices:
-                        wall_contacts.append(
-                            (
-                                i,
-                                float(s_grids[i][idx_pt]),
-                                b.inward_normal,
-                                float(viols[idx_pt]),
-                                unif_wall,
+                    m_wall = int(hit_indices.size)
+                    if m_wall > 0:
+                        unif_wall = max(0.0, float(np.min(viols))) if mu_rigid > 0.0 else 0.0
+                        obstacle_counts[i] += 1
+                        for idx_pt in hit_indices:
+                            wall_contacts.append(
+                                (
+                                    i,
+                                    float(s_grids[i][idx_pt]),
+                                    b.inward_normal,
+                                    float(viols[idx_pt]),
+                                    unif_wall,
+                                    m_wall,
+                                )
                             )
-                        )
-                        contact_counts[i] += 1
 
             last_max_overlap = max_overlap
             last_max_bviol = max_bviol
@@ -556,20 +580,20 @@ class DeformableCylinderPackingSolver3D:
             # 4. Accumulate compliance-normalized bending loads and rigid-body shifts.
             rigid_shifts = np.zeros((n_cyl, 3), dtype=np.float64)
 
-            for i, j, s_i, s_j, normal, delta, unif_i, unif_j, is_self in pair_contacts:
+            for i, j, s_i, s_j, normal, delta, unif_i, unif_j, m_pair, is_self in pair_contacts:
                 ci = cyl_list[i]
                 cj = cyl_list[j]
                 if is_self:
                     # Rigid shift cannot separate a cylinder from its own periodic image;
                     # apply opposing transverse bending loads at s_i and s_j.
-                    mi = max(int(contact_counts[i]), 1)
+                    eff_mi = max(int(obstacle_counts[i]) * m_pair, 1)
                     self._apply_contact_step(
                         ci,
                         s_i,
                         normal,
                         0.5 * delta,
                         0.0,
-                        mi,
+                        eff_mi,
                         omega_bend,
                         0.0,
                         0.0,
@@ -582,7 +606,7 @@ class DeformableCylinderPackingSolver3D:
                         -normal,
                         0.5 * delta,
                         0.0,
-                        mi,
+                        eff_mi,
                         omega_bend,
                         0.0,
                         0.0,
@@ -609,7 +633,7 @@ class DeformableCylinderPackingSolver3D:
                             normal,
                             w_i * delta,
                             w_i * min(unif_i, delta),
-                            max(int(contact_counts[i]), 1),
+                            max(int(obstacle_counts[i]) * m_pair, 1),
                             omega_bend,
                             omega_rigid,
                             mu_rigid,
@@ -623,7 +647,7 @@ class DeformableCylinderPackingSolver3D:
                             -normal,
                             w_j * delta,
                             w_j * min(unif_j, delta),
-                            max(int(contact_counts[j]), 1),
+                            max(int(obstacle_counts[j]) * m_pair, 1),
                             omega_bend,
                             omega_rigid,
                             mu_rigid,
@@ -631,7 +655,7 @@ class DeformableCylinderPackingSolver3D:
                             snapped_normals[j],
                         )
 
-            for i, s_i, inward_n, delta, unif_wall in wall_contacts:
+            for i, s_i, inward_n, delta, unif_wall, m_wall in wall_contacts:
                 ci = cyl_list[i]
                 self._apply_contact_step(
                     ci,
@@ -639,7 +663,7 @@ class DeformableCylinderPackingSolver3D:
                     inward_n,
                     delta,
                     min(unif_wall, delta),
-                    max(int(contact_counts[i]), 1),
+                    max(int(obstacle_counts[i]) * m_wall, 1),
                     omega_bend,
                     omega_rigid,
                     mu_rigid,
@@ -650,15 +674,33 @@ class DeformableCylinderPackingSolver3D:
             # 5. Decay stale bending loads on well-separated nodes.
             self._unload_stale_loads(cyl_list, elem_min_surplus)
 
-            # 6. Apply rigid translations, wrap periodic midpoints, enforce snapped symmetry planes, solve beams.
+            # 6. Apply rigid translations (with adaptive-restart momentum to accelerate
+            # ill-conditioned sliding modes such as axial staggering), wrap periodic midpoints,
+            # enforce snapped symmetry planes, and solve beams.
             for i, c in enumerate(cyl_list):
                 if snapped_normals[i]:
                     shift_i = _project_out_normals(rigid_shifts[i], snapped_normals[i])
                     self._enforce_snapped_plane_loads(c, snapped_normals[i])
                 else:
                     shift_i = rigid_shifts[i]
+
                 if np.any(shift_i != 0.0):
-                    c.translate(shift_i)
+                    # Per-cylinder adaptive-restart momentum: accelerate consistent descent
+                    # directions and reset immediately on reversal to prevent oscillation.
+                    if float(np.dot(rigid_vel[i], shift_i)) > 0.0:
+                        step_i = shift_i + rigid_momentum * rigid_vel[i]
+                        # Cap single-step displacement to prevent tunneling past neighbors.
+                        step_norm = float(np.linalg.norm(step_i))
+                        max_step = 0.5 * c.radius
+                        if step_norm > max_step:
+                            step_i = step_i * (max_step / step_norm)
+                        rigid_vel[i] = step_i
+                    else:
+                        step_i = shift_i
+                        rigid_vel[i] = shift_i.copy()
+                    c.translate(step_i)
+                else:
+                    rigid_vel[i].fill(0.0)
                 # Keep snapped midpoints strictly on their symmetry planes.
                 for b in sym_boundaries:
                     if b.name in snapped_faces[i]:
@@ -694,6 +736,7 @@ class DeformableCylinderPackingSolver3D:
         n_unit = eff_n / eff_norm
         c_max = cyl.beam.max_compliance
         c_loc = cyl.beam.local_compliance(s)
+        c_peak = cyl.beam.peak_compliance(s)
         c_floor = 1e-6 * c_max
 
         # Transverse fraction of contact normal (beam bending cannot resolve axial overlap).
@@ -705,9 +748,10 @@ class DeformableCylinderPackingSolver3D:
         diff_disp = max(0.0, target_disp - uniform_disp)
 
         if mu_rigid > 0.0:
-            # Smoothly transfer resolution to rigid translation near pinned/clamped supports
-            # or when contact is predominantly axial.
-            support_factor = min(1.0, max(0.0, c_loc / (1e-4 * c_max))) if c_max > 0.0 else 0.0
+            # Smoothly route near-support contacts (where c_loc << c_max and bending
+            # would amplify midspan deflection via lever-arm ratio c_peak / c_loc)
+            # and predominantly axial contacts to rigid-body translation.
+            support_factor = min(1.0, max(0.0, c_loc / c_max)) if c_max > 0.0 else 0.0
             bend_authority = support_factor * n_perp_sq
             alpha_bend = bend_authority * (1.0 - mu_rigid)
             alpha_rigid = 1.0 - alpha_bend
@@ -719,7 +763,9 @@ class DeformableCylinderPackingSolver3D:
 
         inv_m = 1.0 / float(contact_count)
         if bend_disp > 0.0 and c_max > 0.0:
-            denom = max(c_loc, c_floor)
+            # Normalize by max(c_peak, c_loc, c_floor) so single-step deflection
+            # everywhere along the entire beam (including midspan) stays <= omega_bend * bend_disp.
+            denom = max(c_peak, c_loc, c_floor)
             delta_f = (omega_bend * bend_disp * inv_m) / denom
             cyl.apply_point_load(s, delta_f * n_unit)
 

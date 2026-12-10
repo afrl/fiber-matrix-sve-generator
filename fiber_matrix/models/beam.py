@@ -272,7 +272,8 @@ class EulerBernoulliBeam1D:
             K_inv_full[np.ix_(self._free_dofs, self._free_dofs)] = K_ff_inv
             self._K_inv_full = K_inv_full
 
-        # Precompute maximum local compliance along the span for compliance flooring.
+        # Precompute displacement rows of compliance operator and max local compliance.
+        self._K_inv_u: np.ndarray = self._K_inv_full[0::2, :].copy()
         s_probe = np.linspace(0.0, self.length, 2 * self.num_elements + 1)
         self.max_compliance: float = max(self.local_compliance(float(s)) for s in s_probe)
 
@@ -329,6 +330,24 @@ class EulerBernoulliBeam1D:
         block = self._K_inv_full[i0 : i0 + 4, i0 : i0 + 4]
         val = float(n_vec @ block @ n_vec)
         return max(0.0, val)
+
+    def peak_compliance(self, s: float) -> float:
+        """Maximum nodal deflection anywhere along the beam per unit point load at ``s``."""
+        elem, xi = self._locate_scalar(s)
+        xi2 = xi * xi
+        xi3 = xi2 * xi
+        n_vec = np.array(
+            [
+                1.0 - 3.0 * xi2 + 2.0 * xi3,
+                self.h * (xi - 2.0 * xi2 + xi3),
+                3.0 * xi2 - 2.0 * xi3,
+                self.h * (-xi2 + xi3),
+            ],
+            dtype=np.float64,
+        )
+        i0 = 2 * elem
+        u_nodes = self._K_inv_u[:, i0 : i0 + 4] @ n_vec
+        return float(np.max(np.abs(u_nodes)))
 
     def add_point_load_inplace(self, nodal_loads: np.ndarray, s: float, force: float) -> None:
         """Accumulate consistent Hermite nodal load for a point force into ``nodal_loads``."""
@@ -565,6 +584,10 @@ class EulerBernoulliBeam3D:
     def local_compliance(self, s: float) -> float:
         """Return transverse local compliance at arc-length ``s``."""
         return self.beam_1d.local_compliance(s)
+
+    def peak_compliance(self, s: float) -> float:
+        """Return peak beam-wide transverse deflection per unit point load at ``s``."""
+        return self.beam_1d.peak_compliance(s)
 
     def solve_from_nodal_loads(
         self, f1: np.ndarray, f2: np.ndarray
