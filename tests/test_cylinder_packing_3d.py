@@ -108,6 +108,19 @@ class TestClosestPointsBetweenSegments:
         assert not math.isnan(dist)
         assert math.isclose(dist, 3.0, rel_tol=1e-12)
 
+    def test_nanometer_scale_crossing_segments(self):
+        dist, u, v, cp_p, cp_q = closest_points_between_segments(
+            np.array([0.0, 0.0, 0.0]),
+            np.array([2e-8, 0.0, 0.0]),
+            np.array([1e-8, 1e-8, 0.0]),
+            np.array([1e-8, -1e-8, 0.0]),
+        )
+        assert dist <= 1e-20
+        assert math.isclose(u, 0.5, abs_tol=1e-12)
+        assert math.isclose(v, 0.5, abs_tol=1e-12)
+        np.testing.assert_allclose(cp_p, np.array([1e-8, 0.0, 0.0]), atol=1e-20)
+        np.testing.assert_allclose(cp_q, np.array([1e-8, 0.0, 0.0]), atol=1e-20)
+
 
 class TestDeformableCylinder3D:
     def test_from_angles_loading_equilibrium_and_metrics(self):
@@ -561,3 +574,60 @@ class TestDeformableCylinderPacking3D:
         )
         rep_sym = verify_cylinder_packing([c_sym_bad], dom_sym, min_gap=0.05, tol=1e-4)
         assert rep_sym.passed is False
+
+    def test_micron_scale_packing_with_default_tol_none(self):
+        avg_diam = 7e-6
+        rve = DeformableCylinderRVE3D()
+        rve.initialize_box_rve(
+            num_fibers=6,
+            vf=0.18,
+            avg_diam=avg_diam,
+            misalignment_std_deg=12.0,
+            youngs_modulus=2.3e11,
+            boundary_type={
+                "x": BoundaryType.PERIODIC,
+                "y": BoundaryType.SYMMETRIC,
+                "z": BoundaryType.FINITE,
+            },
+            end_condition=BeamEndCondition.CLAMPED_CLAMPED,
+            num_elements=8,
+            seed=808,
+        )
+        result = rve.solve()
+        assert result.converged is True
+
+        min_gap = avg_diam * 0.05
+        report = verify_cylinder_packing(result.cylinders, rve.domain, min_gap=min_gap)
+        assert report.passed is True
+        assert report.max_overlap <= 1e-4 * (0.5 * avg_diam)
+        assert report.max_boundary_violation <= 1e-4 * (0.5 * avg_diam)
+        assert report.max_equilibrium_residual < 1e-8
+
+    def test_micron_scale_symmetric_non_snapping_resolves_inward(self):
+        avg_diam = 7e-6
+        radius = 0.5 * avg_diam  # 3.5e-6
+        domain = BoxDomain3D(
+            (40e-6, 40e-6, 40e-6),
+            (BoundaryType.SYMMETRIC, BoundaryType.FINITE, BoundaryType.FINITE),
+        )
+        # Placed at x = 0.8e-6 (~23% of radius inside x=0 SYMMETRIC wall): must push inward, not snap
+        cyl = DeformableCylinder3D.from_angles(
+            index=0,
+            midpoint=np.array([0.8e-6, 20e-6, 20e-6]),
+            theta=0.0,
+            phi=0.0,
+            length=24e-6,
+            radius=radius,
+            youngs_modulus=2.3e11,
+            end_condition=BeamEndCondition.SIMPLY_SUPPORTED,
+            num_elements=8,
+        )
+        solver = DeformableCylinderPackingSolver3D(min_spacing_ratio=0.05, iterations_max=400)
+        result = solver.solve([cyl], domain)
+        assert result.converged is True
+
+        min_gap = avg_diam * 0.05
+        assert cyl.midpoint[0] >= radius + 0.5 * min_gap - 1e-10
+        report = verify_cylinder_packing(result.cylinders, domain, min_gap=min_gap)
+        assert report.passed is True
+        assert report.max_boundary_violation <= 1e-4 * radius

@@ -435,8 +435,15 @@ class NURBSSurface:
         raw_normals = np.cross(S_u, S_v)
         norms = np.linalg.norm(raw_normals, axis=-1)
 
+        pts_center = np.mean(pts, axis=(0, 1))
+        pts_scale = max(
+            float(np.max(np.linalg.norm(pts - pts_center, axis=-1))), 1e-300
+        )
+        area_tol = 1e-14 * pts_scale * pts_scale
+        cap_tol = 1e-18 * pts_scale * pts_scale
+
         unit_normals = np.zeros_like(pts)
-        valid = norms > 1e-14
+        valid = norms > area_tol
         unit_normals[valid] = raw_normals[valid] / norms[valid, np.newaxis]
 
         # North pole (row 0): area-weighted sum of incident polar-cap triangle normals
@@ -445,7 +452,7 @@ class NURBSSurface:
         ring1_next = np.roll(ring1, -1, axis=0)
         cap_n = np.sum(np.cross(ring1 - p_north, ring1_next - p_north), axis=0)
         cap_n_len = float(np.linalg.norm(cap_n))
-        if cap_n_len > 1e-18:
+        if cap_n_len > cap_tol:
             north_unit = cap_n / cap_n_len
         else:
             north_unit = np.array([0.0, 0.0, 1.0], dtype=np.float64)
@@ -457,7 +464,7 @@ class NURBSSurface:
         ring_last_next = np.roll(ring_last, -1, axis=0)
         cap_s = np.sum(np.cross(ring_last_next - p_south, ring_last - p_south), axis=0)
         cap_s_len = float(np.linalg.norm(cap_s))
-        if cap_s_len > 1e-18:
+        if cap_s_len > cap_tol:
             south_unit = cap_s / cap_s_len
         else:
             south_unit = np.array([0.0, 0.0, -1.0], dtype=np.float64)
@@ -479,12 +486,14 @@ class NURBSSurface:
                     + np.cross(pts[r, c_prev] - p_c, pts[r + 1, c] - p_c)
                 )
                 n_len = float(np.linalg.norm(n_acc))
-                if n_len > 1e-18:
+                if n_len > cap_tol:
                     unit_normals[r, c] = n_acc / n_len
                 else:
                     radial = p_c - 0.5 * (p_north + p_south)
                     r_len = float(np.linalg.norm(radial))
-                    unit_normals[r, c] = radial / r_len if r_len > 1e-18 else north_unit
+                    unit_normals[r, c] = (
+                        radial / r_len if r_len > 1e-18 * pts_scale else north_unit
+                    )
 
         return pts, unit_normals
 
@@ -585,15 +594,117 @@ def _compute_mesh_vertex_normals(
     np.add.at(vnormals, tris[:, 2], face_normals)
 
     lens = np.linalg.norm(vnormals, axis=1)
-    good = lens > 1e-18
+    center = np.mean(verts, axis=0)
+    v_scale = max(float(np.max(np.linalg.norm(verts - center, axis=1))), 1e-300)
+    area_tol = 1e-18 * v_scale * v_scale
+    good = lens > area_tol
     vnormals[good] /= lens[good, np.newaxis]
     if not np.all(good):
-        center = np.mean(verts, axis=0)
         fallback = verts[~good] - center
         flens = np.linalg.norm(fallback, axis=1, keepdims=True)
-        fallback = np.where(flens > 1e-18, fallback / np.maximum(flens, 1e-18), np.array([0.0, 0.0, 1.0]))
+        rad_tol = 1e-18 * v_scale
+        fallback = np.where(
+            flens > rad_tol,
+            fallback / np.maximum(flens, rad_tol),
+            np.array([0.0, 0.0, 1.0]),
+        )
         vnormals[~good] = fallback
     return vnormals
+
+
+def _point_to_triangle_distances(
+    points: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray
+) -> np.ndarray:
+    """Exact scale-invariant Euclidean distance from ``points`` to paired triangles ``(a, b, c)``."""
+    p = points.reshape(-1, 3)
+    va = a.reshape(-1, 3)
+    vb = b.reshape(-1, 3)
+    vc = c.reshape(-1, 3)
+    k = len(p)
+    if k == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    ab = vb - va
+    ac = vc - va
+    ap = p - va
+
+    ab_sq = ab[:, 0] * ab[:, 0] + ab[:, 1] * ab[:, 1] + ab[:, 2] * ab[:, 2]
+    ac_sq = ac[:, 0] * ac[:, 0] + ac[:, 1] * ac[:, 1] + ac[:, 2] * ac[:, 2]
+    edge_sq = np.maximum(ab_sq, ac_sq)
+    eps_l2 = np.maximum(1e-24 * edge_sq, 1e-300)
+    eps_l4 = np.maximum(1e-24 * edge_sq * edge_sq, 1e-300)
+
+    d1 = ab[:, 0] * ap[:, 0] + ab[:, 1] * ap[:, 1] + ab[:, 2] * ap[:, 2]
+    d2 = ac[:, 0] * ap[:, 0] + ac[:, 1] * ap[:, 1] + ac[:, 2] * ap[:, 2]
+
+    closest = np.empty_like(p)
+    done = np.zeros(k, dtype=bool)
+
+    m_a = (d1 <= 0.0) & (d2 <= 0.0)
+    if np.any(m_a):
+        closest[m_a] = va[m_a]
+        done |= m_a
+
+    bp = p - vb
+    d3 = ab[:, 0] * bp[:, 0] + ab[:, 1] * bp[:, 1] + ab[:, 2] * bp[:, 2]
+    d4 = ac[:, 0] * bp[:, 0] + ac[:, 1] * bp[:, 1] + ac[:, 2] * bp[:, 2]
+    m_b = (~done) & (d3 >= 0.0) & (d4 <= d3)
+    if np.any(m_b):
+        closest[m_b] = vb[m_b]
+        done |= m_b
+
+    vc_val = d1 * d4 - d3 * d2
+    m_ab = (~done) & (vc_val <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    if np.any(m_ab):
+        denom = d1[m_ab] - d3[m_ab]
+        valid = np.abs(denom) > eps_l2[m_ab]
+        v = np.where(valid, d1[m_ab] / np.where(valid, denom, 1.0), 0.0)
+        closest[m_ab] = va[m_ab] + v[:, np.newaxis] * ab[m_ab]
+        done |= m_ab
+
+    cp = p - vc
+    d5 = ab[:, 0] * cp[:, 0] + ab[:, 1] * cp[:, 1] + ab[:, 2] * cp[:, 2]
+    d6 = ac[:, 0] * cp[:, 0] + ac[:, 1] * cp[:, 1] + ac[:, 2] * cp[:, 2]
+    m_c = (~done) & (d6 >= 0.0) & (d5 <= d6)
+    if np.any(m_c):
+        closest[m_c] = vc[m_c]
+        done |= m_c
+
+    vb_val = d5 * d2 - d1 * d6
+    m_ac = (~done) & (vb_val <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    if np.any(m_ac):
+        denom = d2[m_ac] - d6[m_ac]
+        valid = np.abs(denom) > eps_l2[m_ac]
+        w = np.where(valid, d2[m_ac] / np.where(valid, denom, 1.0), 0.0)
+        closest[m_ac] = va[m_ac] + w[:, np.newaxis] * ac[m_ac]
+        done |= m_ac
+
+    va_val = d3 * d6 - d5 * d4
+    d43 = d4 - d3
+    d56 = d5 - d6
+    m_bc = (~done) & (va_val <= 0.0) & (d43 >= 0.0) & (d56 >= 0.0)
+    if np.any(m_bc):
+        denom = d43[m_bc] + d56[m_bc]
+        valid = np.abs(denom) > eps_l2[m_bc]
+        w = np.where(valid, d43[m_bc] / np.where(valid, denom, 1.0), 0.0)
+        closest[m_bc] = vb[m_bc] + w[:, np.newaxis] * (vc[m_bc] - vb[m_bc])
+        done |= m_bc
+
+    m_face = ~done
+    if np.any(m_face):
+        denom = va_val[m_face] + vb_val[m_face] + vc_val[m_face]
+        valid = np.abs(denom) > eps_l4[m_face]
+        safe = np.where(valid, denom, 1.0)
+        v = np.where(valid, vb_val[m_face] / safe, 0.0)
+        w = np.where(valid, vc_val[m_face] / safe, 0.0)
+        closest[m_face] = (
+            va[m_face]
+            + v[:, np.newaxis] * ab[m_face]
+            + w[:, np.newaxis] * ac[m_face]
+        )
+
+    diff = p - closest
+    return np.sqrt(diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1] + diff[:, 2] * diff[:, 2])
 
 
 def _check_manifold_topology(
@@ -778,11 +889,11 @@ class ClosedNURBSShape:
         return verts.copy(), tris.copy(), vnormals.copy()
 
     def _compute_chordal_error_bound(self, num_u: int, num_v: int) -> float:
-        """Compute upper bound on chordal deviation between exact NURBS and tessellation.
+        """Compute tight geometric chordal deviation bound between exact NURBS and tessellation.
 
-        Evaluates exact NURBS points at mid-edges and mid-patches of the
-        ``(num_u, num_v)`` parameter grid and measures their deviation from the
-        linear tessellation triangles.
+        Measures exact perpendicular distance from NURBS mid-patch and mid-edge
+        samples to their incident tessellation triangles, eliminating tangential
+        parametrization-shift inflation while remaining conservative.
         """
         u_coarse = np.linspace(0.0, 1.0, num_u, dtype=np.float64)
         v_coarse = np.linspace(0.0, 1.0, num_v, endpoint=False, dtype=np.float64)
@@ -790,31 +901,53 @@ class ClosedNURBSShape:
         dv = 1.0 / float(num_v)
         v_mid = v_coarse + 0.5 * dv
 
-        # Evaluate exact surface at coarse grid and mid-patch centers
         grid_c = self.surface.evaluate(u_coarse, v_coarse)
         grid_mid = self.surface.evaluate(u_mid, v_mid)
+        grid_u_edge = self.surface.evaluate(u_mid, v_coarse)
+        grid_v_edge = self.surface.evaluate(u_coarse[1:-1], v_mid)
 
-        # Compare each exact mid-patch point against the bilinear diagonal midpoint
         p00 = grid_c[:-1, :, :]
         p10 = grid_c[1:, :, :]
         p01 = np.roll(p00, -1, axis=1)
         p11 = np.roll(p10, -1, axis=1)
 
-        # In our triangulation, each quad (p00, p10, p11, p01) is split along diagonal (p00, p11).
-        # The diagonal midpoint lies directly on the piecewise linear mesh!
-        diag_mid = 0.5 * (p00 + p11)
-        dev_center = float(np.max(np.linalg.norm(grid_mid - diag_mid, axis=-1)))
+        # In our manifold triangulation:
+        #   Row 0 (north cap): triangle (p00, p10, p11) where p00 == p01
+        #   Interior rows 1..num_u-3: Tri1 (p00, p10, p11) and Tri2 (p00, p11, p01)
+        #   Last row num_u-2 (south cap): triangle (p00, p10, p01) where p10 == p11
+        # Note: for row 0, Tri1 is exact; for last row, Tri2 is exact.
+        d_mid_t1 = _point_to_triangle_distances(grid_mid, p00, p10, p11).reshape(num_u - 1, num_v)
+        d_mid_t2 = _point_to_triangle_distances(grid_mid, p00, p11, p01).reshape(num_u - 1, num_v)
+        d_mid = np.minimum(d_mid_t1, d_mid_t2)
+        d_mid[0] = d_mid_t1[0]
+        d_mid[-1] = d_mid_t2[-1]
+        dev_center = float(np.max(d_mid))
 
-        # Also check u-edge midpoints and v-edge midpoints
-        grid_u_edge = self.surface.evaluate(u_mid, v_coarse)
-        dev_u = float(np.max(np.linalg.norm(grid_u_edge - 0.5 * (p00 + p10), axis=-1)))
-
-        grid_v_edge = self.surface.evaluate(u_coarse[1:-1], v_mid)
-        ring_p = grid_c[1:-1]
-        ring_p_next = np.roll(ring_p, -1, axis=1)
-        dev_v = float(
-            np.max(np.linalg.norm(grid_v_edge - 0.5 * (ring_p + ring_p_next), axis=-1))
+        # u-edge midpoint (u_{i+0.5}, v_j) lies on edge (p00, p10) shared by cell (i, j) and cell (i, j-1)
+        d_u_right = _point_to_triangle_distances(grid_u_edge, p00, p10, p11).reshape(num_u - 1, num_v)
+        p00_prev = np.roll(p00, 1, axis=1)
+        p10_prev = np.roll(p10, 1, axis=1)
+        d_u_left = _point_to_triangle_distances(grid_u_edge, p00_prev, p10, p00).reshape(num_u - 1, num_v)
+        d_u = np.minimum(d_u_right, d_u_left)
+        d_u[0] = np.minimum(
+            d_u_right[0],
+            _point_to_triangle_distances(grid_u_edge[0], p00[0], p10_prev[0], p10[0]),
         )
+        d_u[-1] = np.minimum(
+            _point_to_triangle_distances(grid_u_edge[-1], p00[-1], p10[-1], p01[-1]),
+            d_u_left[-1],
+        )
+        dev_u = float(np.max(d_u))
+
+        # v-edge midpoint (u_i, v_{j+0.5}) for i in 1..num_u-2 lies on edge (ring_i[j], ring_i[j+1])
+        # shared by triangle above (row i-1) and triangle below (row i)
+        d_v_above = _point_to_triangle_distances(
+            grid_v_edge, p00[:-1], p10[:-1], p11[:-1]
+        ).reshape(num_u - 2, num_v)
+        d_v_below = _point_to_triangle_distances(
+            grid_v_edge, p00[1:], p11[1:], p01[1:]
+        ).reshape(num_u - 2, num_v)
+        dev_v = float(np.max(np.minimum(d_v_above, d_v_below)))
 
         # Conservative factor 1.25 covers off-center curvature peaks within a patch
         return 1.25 * max(dev_center, dev_u, dev_v)

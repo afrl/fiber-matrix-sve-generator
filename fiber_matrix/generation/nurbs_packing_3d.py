@@ -175,7 +175,10 @@ class RigidNURBSPackingSolver3D:
         eq_radii = np.array([m.equivalent_radius for m in meshes], dtype=np.float64)
         volumes = np.array([m.volume for m in meshes], dtype=np.float64)
         r_mins = np.array([m.radius_min for m in meshes], dtype=np.float64)
-        r_maxs = np.array([m.radius_max for m in meshes], dtype=np.float64)
+        ctrl_radii = np.array([m.control_bounding_radius for m in meshes], dtype=np.float64)
+        local_centroids = np.array([m.centroid for m in meshes], dtype=np.float64)
+        # Parallel-axis squared radius of gyration around local pivot (equals 0.4*R_eq^2 when centered)
+        rg2_arr = 0.4 * (eq_radii**2) + np.sum(local_centroids**2, axis=1)
         chordals = np.array([m.chordal_error_bound for m in meshes], dtype=np.float64)
 
         avg_r_eq = float(np.mean(eq_radii))
@@ -208,14 +211,21 @@ class RigidNURBSPackingSolver3D:
         for _ in range(40):
             stage0_disp = np.zeros((n_p, 3), dtype=np.float64)
             any_deep = False
+            stage0_centroids = np.array(
+                [
+                    particles[i].position + particles[i].rotation_matrix() @ local_centroids[i]
+                    for i in range(n_p)
+                ],
+                dtype=np.float64,
+            )
 
             for i in range(n_p):
-                pos_i = particles[i].position
+                cent_i = stage0_centroids[i]
                 for j in range(i + 1, n_p):
                     thresh = 0.75 * (r_mins[i] + r_mins[j])
-                    pos_j_base = particles[j].position
+                    cent_j = stage0_centroids[j]
                     # Use minimum image vector for O(1) periodic check
-                    delta = domain.minimum_image_vector(pos_j_base, pos_i)
+                    delta = domain.minimum_image_vector(cent_j, cent_i)
                     dist = float(np.linalg.norm(delta))
                     if dist < thresh:
                         any_deep = True
@@ -233,7 +243,7 @@ class RigidNURBSPackingSolver3D:
 
             # Push centers inside FINITE / SYMMETRIC walls if deeply protruding
             for i in range(n_p):
-                pos_i = particles[i].position
+                cent_i = stage0_centroids[i]
                 for face in domain.boundaries:
                     if face.type is BoundaryType.PERIODIC:
                         continue
@@ -241,7 +251,7 @@ class RigidNURBSPackingSolver3D:
                         (self.wall_clearance if face.type is BoundaryType.FINITE else 0.5 * gap)
                         + 0.75 * r_mins[i]
                     )
-                    d = float(face.get_signed_distance(pos_i))
+                    d = float(face.get_signed_distance(cent_i))
                     if d < target:
                         any_deep = True
                         stage0_disp[i] += 0.65 * (target - d) * face.inward_normal
@@ -284,13 +294,15 @@ class RigidNURBSPackingSolver3D:
             max_pen = 0.0
             max_wall = 0.0
 
-            # Precompute rotation matrices and tight world AABBs once per iteration
+            # Precompute rotation matrices, world centroids, and tight world AABBs once per iteration
             rot_mats: List[np.ndarray] = []
+            world_centroids = np.empty((n_p, 3), dtype=np.float64)
             aabb_min = np.empty((n_p, 3), dtype=np.float64)
             aabb_max = np.empty((n_p, 3), dtype=np.float64)
             for i, (p, m) in enumerate(zip(particles, meshes)):
                 R = p.rotation_matrix()
                 rot_mats.append(R)
+                world_centroids[i] = p.position + R @ local_centroids[i]
                 bmin, bmax = _transform_aabbs_arvo(
                     m.local_aabb_min[np.newaxis, :],
                     m.local_aabb_max[np.newaxis, :],
@@ -306,21 +318,22 @@ class RigidNURBSPackingSolver3D:
                 m_i = meshes[i]
                 R_i = rot_mats[i]
                 pos_i = p_i.position
+                cent_i = world_centroids[i]
                 amin_i = aabb_min[i]
                 amax_i = aabb_max[i]
-                rg2_i = 0.4 * (eq_radii[i] ** 2)
+                rg2_i = float(rg2_arr[i])
 
                 for j in range(i + 1, n_p):
                     p_j = particles[j]
                     m_j = meshes[j]
                     R_j = rot_mats[j]
                     target_ij = gap + chordals[i] + chordals[j]
-                    max_reach_sq = (r_maxs[i] + r_maxs[j] + target_ij) ** 2
+                    max_reach_sq = (ctrl_radii[i] + ctrl_radii[j] + target_ij) ** 2
                     bmin_base = aabb_min[j]
                     bmax_base = aabb_max[j]
-                    rg2_j = 0.4 * (eq_radii[j] ** 2)
+                    rg2_j = float(rg2_arr[j])
 
-                    # Vectorized sphere + AABB filter across all periodic shifts at once
+                    # Vectorized exact conservative sphere + AABB filter across all periodic shifts
                     d_centers = (p_j.position[np.newaxis, :] + shifts_all_arr) - pos_i[np.newaxis, :]
                     d2_centers = (
                         d_centers[:, 0] * d_centers[:, 0]
@@ -356,6 +369,7 @@ class RigidNURBSPackingSolver3D:
                         w_j = 1.0 - w_i
 
                         pos_j_img = p_j.position + shift
+                        cent_j_img = world_centroids[j] + shift
                         disp_i, tau_i, _ = _aggregate_contacts(
                             manifold.contact_points, p_i.position, sign=1.0
                         )
@@ -366,7 +380,7 @@ class RigidNURBSPackingSolver3D:
                         # Guard against opposing contact normal cancellation
                         disp_norm = float(np.linalg.norm(disp_i))
                         if disp_norm < 0.25 * manifold.max_penetration:
-                            c_vec = p_i.position - pos_j_img
+                            c_vec = cent_i - cent_j_img
                             c_len = float(np.linalg.norm(c_vec))
                             if c_len > 1e-12 * avg_r_eq:
                                 fallback_dir = c_vec / c_len
@@ -402,8 +416,8 @@ class RigidNURBSPackingSolver3D:
                     amin_i = aabb_min[i]
                     amax_i = aabb_max[i]
                     target_ii = gap + 2.0 * chordals[i]
-                    max_reach_sq = (2.0 * r_maxs[i] + target_ii) ** 2
-                    rg2_i = 0.4 * (eq_radii[i] ** 2)
+                    max_reach_sq = (2.0 * ctrl_radii[i] + target_ii) ** 2
+                    rg2_i = float(rg2_arr[i])
 
                     s_cand = np.flatnonzero(nz_len_sq <= max_reach_sq)
                     if len(s_cand) == 0:
@@ -435,10 +449,19 @@ class RigidNURBSPackingSolver3D:
                             manifold.contact_points, p_i.position, sign=1.0
                         )
                         if float(np.linalg.norm(tau_i)) < 1e-12 * (eq_radii[i] ** 2):
-                            # Deterministic torque perpendicular to shift axis to tilt long axis
+                            # Canonicalize s_dir so +shift and -shift produce constructive torque
                             shift_len = float(np.linalg.norm(shift))
-                            s_dir = shift / max(shift_len, 1e-30)
-                            ref = np.array([1.0, 0.0, 0.0]) if abs(s_dir[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+                            s_dir = shift / max(shift_len, 1e-300)
+                            for comp in s_dir:
+                                if abs(float(comp)) > 1e-12:
+                                    if comp < 0.0:
+                                        s_dir = -s_dir
+                                    break
+                            ref = (
+                                np.array([1.0, 0.0, 0.0])
+                                if abs(s_dir[0]) < 0.8
+                                else np.array([0.0, 1.0, 0.0])
+                            )
                             tau_i = (manifold.max_penetration * eq_radii[i]) * np.cross(s_dir, ref)
 
                         omega_accum[i] += (self.eta_rot / rg2_i) * tau_i
@@ -449,7 +472,7 @@ class RigidNURBSPackingSolver3D:
             for i in range(n_p):
                 p_i = particles[i]
                 m_i = meshes[i]
-                rg2_i = 0.4 * (eq_radii[i] ** 2)
+                rg2_i = float(rg2_arr[i])
 
                 wall_contacts = detect_boundary_contacts(
                     p_i, m_i, domain, min_gap=gap, wall_clearance=self.wall_clearance

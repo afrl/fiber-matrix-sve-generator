@@ -44,14 +44,14 @@ def closest_points_between_segments(
     e = float(np.dot(d2, d2))
     f = float(np.dot(d2, r))
 
-    eps = 1e-15
-    if a <= eps and e <= eps:
+    eps_deg = max(1e-300, 1e-28 * max(a, e))
+    if a <= eps_deg and e <= eps_deg:
         u = 0.0
         v = 0.0
-    elif a <= eps:
+    elif a <= eps_deg:
         u = 0.0
         v = min(1.0, max(0.0, f / e))
-    elif e <= eps:
+    elif e <= eps_deg:
         v = 0.0
         c = float(np.dot(d1, r))
         u = min(1.0, max(0.0, -c / a))
@@ -124,9 +124,9 @@ def _closest_points_polylines_matrix(
     f = np.sum(d2 * r, axis=2)   # (Na, Nb)
     denom = a * e - b * b
 
-    eps = 1e-15
-    deg_a = a <= eps
-    deg_e = e <= eps
+    eps_deg = np.maximum(1e-300, 1e-28 * np.maximum(a, e))
+    deg_a = a <= eps_deg
+    deg_e = e <= eps_deg
     safe_a = np.where(deg_a, 1.0, a)
     safe_e = np.where(deg_e, 1.0, e)
 
@@ -240,7 +240,7 @@ class DeformableCylinderPackingSolver3D:
         bending_relaxation: float = 0.25,
         rigid_mobility: float = 0.35,
         samples_per_element: int = 2,
-        tol: float = 1e-6,
+        tol: Optional[float] = None,
         iteration_callback: Optional[Callable[[int, float, float], None]] = None,
     ) -> None:
         if not math.isfinite(min_spacing_ratio) or min_spacing_ratio < 0.0:
@@ -253,15 +253,15 @@ class DeformableCylinderPackingSolver3D:
             raise ValueError("rigid_mobility must be in [0, 1].")
         if samples_per_element < 1:
             raise ValueError("samples_per_element must be >= 1.")
-        if tol <= 0.0:
-            raise ValueError("tol must be > 0.")
+        if tol is not None and (not math.isfinite(tol) or tol <= 0.0):
+            raise ValueError("tol must be None or a positive finite float.")
 
         self.min_spacing_ratio: float = float(min_spacing_ratio)
         self.iterations_max: int = int(iterations_max)
         self.bending_relaxation: float = float(bending_relaxation)
         self.rigid_mobility: float = float(rigid_mobility)
         self.samples_per_element: int = int(samples_per_element)
-        self.tol: float = float(tol)
+        self.tol: Optional[float] = None if tol is None else float(tol)
         self.iteration_callback = iteration_callback
 
     def solve(
@@ -291,6 +291,8 @@ class DeformableCylinderPackingSolver3D:
 
         avg_radius = float(np.mean([c.radius for c in cyl_list]))
         min_gap = 2.0 * avg_radius * self.min_spacing_ratio
+        eff_tol = self.tol if self.tol is not None else 1e-6 * avg_radius
+        dist_eps = 1e-12 * avg_radius
 
         # Precompute polyline sample grids per cylinder.
         s_grids: List[np.ndarray] = []
@@ -316,7 +318,7 @@ class DeformableCylinderPackingSolver3D:
             for b in sym_boundaries:
                 sd_mid = abs(float(b.get_signed_distance(c.midpoint)))
                 tn = abs(float(np.dot(c.direction, b.inward_normal)))
-                if sd_mid <= 1e-6 and tn <= 1e-6:
+                if sd_mid <= 1e-6 * c.radius and tn <= 1e-6:
                     snapped_faces[i].add(b.name)
                     snapped_normals[i].append(b.inward_normal.copy())
                     # Snap midpoint exactly onto plane.
@@ -329,7 +331,8 @@ class DeformableCylinderPackingSolver3D:
 
         periodic_shifts = domain.get_periodic_shifts(include_zero=True)
         shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
-        shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < 1e-15
+        shift_eps = 1e-12 * float(np.min(domain.dims))
+        shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < shift_eps
 
         omega_bend = self.bending_relaxation
         omega_rigid = 0.95
@@ -402,8 +405,8 @@ class DeformableCylinderPackingSolver3D:
                     seg_len_j = cj.length / float(len(pts_j_base) - 1)
 
                     base_clear = r_i + r_j + min_gap
-                    thresh = base_clear + sag_i + sag_j + 0.5 * self.tol
-                    broad_margin = min_gap + 0.1 * max(r_i, r_j) + 0.5 * self.tol
+                    thresh = base_clear + sag_i + sag_j + 0.5 * eff_tol
+                    broad_margin = min_gap + 0.1 * max(r_i, r_j) + 0.5 * eff_tol
                     is_self = i == j
 
                     # Vectorized AABB broad-phase across all periodic shifts.
@@ -482,7 +485,7 @@ class DeformableCylinderPackingSolver3D:
                             delta = thresh - d_val
                             if delta <= 0.0:
                                 continue
-                            if d_val > 1e-12:
+                            if d_val > dist_eps:
                                 normal = diff_mat[ei, ej] / d_val
                             else:
                                 normal = _fallback_unit_normal(ci.direction, i, j)
@@ -530,7 +533,7 @@ class DeformableCylinderPackingSolver3D:
                     r_eff = c.radius * np.sqrt(np.maximum(0.0, 1.0 - tn * tn))
                     gap_offset = 0.5 * min_gap if b.type is BoundaryType.SYMMETRIC else 0.0
                     phys_target = r_eff + gap_offset + sag_i
-                    solver_target = phys_target + 0.5 * self.tol
+                    solver_target = phys_target + 0.5 * eff_tol
 
                     phys_viol = float(np.max(phys_target - sd))
                     if phys_viol > max_bviol:
@@ -566,7 +569,7 @@ class DeformableCylinderPackingSolver3D:
             if self.iteration_callback is not None:
                 self.iteration_callback(it, max_overlap, max_bviol)
 
-            is_clean = max_overlap <= self.tol and max_bviol <= self.tol
+            is_clean = max_overlap <= eff_tol and max_bviol <= eff_tol
 
             if is_clean:
                 clean_passes += 1
@@ -794,15 +797,24 @@ class DeformableCylinderPackingSolver3D:
         """Safely decay stale nodal contact loads on well-separated nodes without overshooting."""
         any_changed = False
         for i, c in enumerate(cyl_list):
+            c_max = c.beam.max_compliance
+            f_scale = c.radius / max(c_max, 1e-300) if c_max > 0.0 else 1.0
+            h_elem = c.beam.beam_1d.h
+            f_zero = 1e-14 * f_scale
+            m_zero = 1e-14 * f_scale * h_elem
+
             if (
-                float(np.max(np.abs(c.nodal_loads_1))) < 1e-14
-                and float(np.max(np.abs(c.nodal_loads_2))) < 1e-14
+                float(np.max(np.abs(c.nodal_loads_1[0::2]))) < f_zero
+                and float(np.max(np.abs(c.nodal_loads_2[0::2]))) < f_zero
+                and float(np.max(np.abs(c.nodal_loads_1[1::2]))) < m_zero
+                and float(np.max(np.abs(c.nodal_loads_2[1::2]))) < m_zero
             ):
                 continue
             surplus_e = elem_min_surplus[i]
             n_nodes = c.beam.num_nodes
             n_elems = c.beam.num_elements
             thresh = 0.05 * c.radius
+            w_eps = 1e-12 * c.radius
 
             for k in range(n_nodes):
                 if k == 0:
@@ -819,13 +831,14 @@ class DeformableCylinderPackingSolver3D:
                 idx1 = idx0 + 2
                 l1 = c.nodal_loads_1[idx0:idx1]
                 l2 = c.nodal_loads_2[idx0:idx1]
-                mag = max(float(np.max(np.abs(l1))), float(np.max(np.abs(l2))))
-                if mag <= 0.0:
+                f_mag = max(abs(float(l1[0])), abs(float(l2[0])))
+                m_mag = max(abs(float(l1[1])), abs(float(l2[1])))
+                if f_mag <= 0.0 and m_mag <= 0.0:
                     continue
 
                 # Cap decay step so deflection reduction stays strictly inside node_surp.
                 w_k = math.hypot(float(c.dofs_1[idx0]), float(c.dofs_2[idx0]))
-                if math.isfinite(node_surp) and w_k > 1e-12:
+                if math.isfinite(node_surp) and w_k > w_eps:
                     max_frac = 0.35 * node_surp / w_k
                     factor = max(0.85, 1.0 - min(0.15, max_frac))
                 else:
@@ -833,11 +846,11 @@ class DeformableCylinderPackingSolver3D:
 
                 l1 *= factor
                 l2 *= factor
-                if float(np.max(np.abs(l1))) < 1e-14:
+                if abs(float(l1[0])) < f_zero and abs(float(l1[1])) < m_zero:
                     l1.fill(0.0)
-                if float(np.max(np.abs(l2))) < 1e-14:
+                if abs(float(l2[0])) < f_zero and abs(float(l2[1])) < m_zero:
                     l2.fill(0.0)
-                if mag > 1e-12:
+                if f_mag > 1e-12 * f_scale or m_mag > 1e-12 * f_scale * h_elem:
                     any_changed = True
         return any_changed
 
@@ -1124,7 +1137,7 @@ class DeformableCylinderRVE3D:
         bending_relaxation: float = 0.25,
         rigid_mobility: float = 0.35,
         samples_per_element: int = 2,
-        tol: float = 1e-6,
+        tol: Optional[float] = None,
         iteration_callback: Optional[Callable[[int, float, float], None]] = None,
     ) -> CylinderPackingResult:
         """Run the coupled deformable cylinder packing solver on the initialized RVE."""
@@ -1178,9 +1191,11 @@ def verify_cylinder_packing(
     domain: BoxDomain3D,
     min_gap: float = 0.0,
     surface_samples_per_cylinder: int = 64,
-    tol: float = 1e-4,
+    tol: Optional[float] = None,
 ) -> CylinderVerificationReport:
     """Independently verify pairwise clearance, boundaries, mirrors, and beam equilibrium."""
+    if tol is not None and (not math.isfinite(tol) or tol <= 0.0):
+        raise ValueError("tol must be None or a positive finite float.")
     cyl_list = list(cylinders)
     n_cyl = len(cyl_list)
     if n_cyl == 0:
@@ -1191,6 +1206,9 @@ def verify_cylinder_packing(
             max_equilibrium_residual=0.0,
             min_clearance=float("inf"),
         )
+
+    avg_radius = float(np.mean([c.radius for c in cyl_list]))
+    eff_tol = float(tol) if tol is not None else 1e-4 * avg_radius
 
     n_samples = max(int(surface_samples_per_cylinder), 32)
     pts_list: List[np.ndarray] = []
@@ -1240,12 +1258,13 @@ def verify_cylinder_packing(
                 viol = max(0.0, viol_cl, viol_surf)
                 if viol > max_bviol:
                     max_bviol = viol
-                if viol > tol:
+                if viol > eff_tol:
                     boundary_violations.append((c.index, b.name))
             elif b.type is BoundaryType.SYMMETRIC:
+                ang_tol = min(1e-4, max(1e-6, eff_tol / max(c.radius, 1e-300)))
                 is_snapped = (
-                    float(np.max(np.abs(sd_cl))) <= tol
-                    and float(np.max(np.abs(tn))) <= tol
+                    float(np.max(np.abs(sd_cl))) <= eff_tol
+                    and float(np.max(np.abs(tn))) <= ang_tol
                 )
                 snapped_map[(i, b.name)] = is_snapped
                 # Minimum inward surface distance from plane b.
@@ -1255,13 +1274,14 @@ def verify_cylinder_packing(
                     viol = max(0.0, 0.5 * min_gap - min_margin)
                     if viol > max_bviol:
                         max_bviol = viol
-                    if viol > tol:
+                    if viol > eff_tol:
                         boundary_violations.append((c.index, b.name))
 
     # 2. Check pairwise clearance across all periodic shifts (including self-periodic i == j, shift != 0).
     periodic_shifts = domain.get_periodic_shifts(include_zero=True)
     shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
-    shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < 1e-15
+    shift_eps = 1e-12 * float(np.min(domain.dims))
+    shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < shift_eps
 
     max_overlap = 0.0
     min_clearance = float("inf")
@@ -1288,12 +1308,12 @@ def verify_cylinder_packing(
                 np.maximum(min_i[np.newaxis, :] - shifted_max_j, shifted_min_j - max_i[np.newaxis, :]),
             )
             aabb_dists = np.linalg.norm(gap_vec, axis=1)
-            cand_mask = (aabb_dists <= min_gap + tol) | (aabb_dists < min_clearance)
+            cand_mask = (aabb_dists <= min_gap + eff_tol) | (aabb_dists < min_clearance)
             if is_self:
                 cand_mask = cand_mask & (~shift_is_zero)
 
             for s_idx in np.nonzero(cand_mask)[0]:
-                if aabb_dists[s_idx] > min_gap + tol and aabb_dists[s_idx] >= min_clearance:
+                if aabb_dists[s_idx] > min_gap + eff_tol and aabb_dists[s_idx] >= min_clearance:
                     continue
                 pts_j = pts_j_base if shift_is_zero[s_idx] else (pts_j_base + shifts_arr[s_idx])
                 dist_mat, _, _, _ = _closest_points_polylines_matrix(pts_i, pts_j)
@@ -1304,7 +1324,7 @@ def verify_cylinder_packing(
                 overlap = (r_sum + min_gap) - min_dist
                 if overlap > max_overlap:
                     max_overlap = overlap
-                if overlap > tol:
+                if overlap > eff_tol:
                     overlapping_pairs_set.add((ci.index, cj.index))
 
     # 3. Check SYMMETRIC mirror images (both distinct pairs and self-mirror for non-snapped cylinders).
@@ -1341,10 +1361,10 @@ def verify_cylinder_packing(
                     np.maximum(min_i[np.newaxis, :] - shifted_max_j, shifted_min_j - max_i[np.newaxis, :]),
                 )
                 aabb_dists = np.linalg.norm(gap_vec, axis=1)
-                cand_mask = (aabb_dists <= min_gap + tol) | (aabb_dists < min_clearance)
+                cand_mask = (aabb_dists <= min_gap + eff_tol) | (aabb_dists < min_clearance)
 
                 for s_idx in np.nonzero(cand_mask)[0]:
-                    if aabb_dists[s_idx] > min_gap + tol and aabb_dists[s_idx] >= min_clearance:
+                    if aabb_dists[s_idx] > min_gap + eff_tol and aabb_dists[s_idx] >= min_clearance:
                         continue
                     pts_j_ref = (
                         pts_j_ref_base
@@ -1361,13 +1381,13 @@ def verify_cylinder_packing(
                     overlap = min_gap - eff_clearance
                     if overlap > max_overlap:
                         max_overlap = overlap
-                    if overlap > tol:
+                    if overlap > eff_tol:
                         overlapping_pairs_set.add((ci.index, cj.index))
 
-    eq_tol = max(1e-7, tol) if tol < 1e-7 else 1e-7
+    eq_tol = 1e-7
     passed = (
-        max_overlap <= tol
-        and max_bviol <= tol
+        max_overlap <= eff_tol
+        and max_bviol <= eff_tol
         and max_eq_res <= eq_tol
         and len(overlapping_pairs_set) == 0
         and len(boundary_violations) == 0

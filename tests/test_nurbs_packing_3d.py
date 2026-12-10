@@ -4,6 +4,7 @@ import pytest
 
 from fiber_matrix.models.boundary import BoundaryType
 from fiber_matrix.models.boundary_3d import BoxDomain3D
+from fiber_matrix.models.nurbs import ClosedNURBSShape
 from fiber_matrix.models.nurbs_generator import (
     ParticleShapeDescriptor,
     generate_nerds_nurbs_particle,
@@ -14,12 +15,15 @@ from fiber_matrix.models.rigid_particle_3d import (
 )
 from fiber_matrix.generation.nurbs_collision import (
     NURBSVerificationReport,
+    SurfaceCollisionMesh,
+    detect_particle_contact,
     generalized_winding_number,
     verify_nurbs_packing_independent,
 )
 from fiber_matrix.generation.nurbs_packing_3d import (
     NURBSPackingResult,
     RigidNURBSPackingRVE3D,
+    RigidNURBSPackingSolver3D,
 )
 
 
@@ -292,3 +296,130 @@ class TestRigidNURBSPacking3D:
             assert p1.shape.rigidity_signature() == p2.shape.rigidity_signature()
             np.testing.assert_allclose(p1.position, p2.position, atol=1e-12)
             np.testing.assert_allclose(p1.quaternion, p2.quaternion, atol=1e-12)
+
+    def test_off_center_from_control_net_broadphase_and_packing(self):
+        base_a = generate_nerds_nurbs_particle(ParticleShapeDescriptor(equivalent_radius=1.0, seed=17))
+        base_b = generate_nerds_nurbs_particle(ParticleShapeDescriptor(equivalent_radius=1.0, seed=18))
+        offset = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+
+        shape_a = ClosedNURBSShape.from_control_net(
+            base_a.surface.control_points + offset,
+            base_a.surface.weights.copy(),
+            base_a.surface.knots_u.copy(),
+            base_a.surface.knots_v.copy(),
+            base_a.surface.degree_u,
+            base_a.surface.degree_v,
+        )
+        shape_b = ClosedNURBSShape.from_control_net(
+            base_b.surface.control_points + offset,
+            base_b.surface.weights.copy(),
+            base_b.surface.knots_u.copy(),
+            base_b.surface.knots_v.copy(),
+            base_b.surface.degree_u,
+            base_b.surface.degree_v,
+        )
+        m_a = shape_a.compute_shape_metrics()
+        m_b = shape_b.compute_shape_metrics()
+
+        # World centroids sit at x=6.0 and x=7.2 (overlapping), while pos_a and pos_b
+        # are separated by 5.2 > m_a.radius_max + m_b.radius_max (~2.8)
+        p_a = RigidNURBSParticle3D(
+            0, shape_a, np.array([4.0, 7.0, 7.0]), np.array([1.0, 0.0, 0.0, 0.0])
+        )
+        p_b = RigidNURBSParticle3D(
+            1,
+            shape_b,
+            np.array([9.2, 7.0, 7.0]),
+            quat_from_axis_angle(np.array([0.0, 0.0, 1.0]), math.pi),
+        )
+        assert float(np.linalg.norm(p_a.position - p_b.position)) > (
+            m_a.radius_max + m_b.radius_max
+        )
+
+        mesh_a = SurfaceCollisionMesh(shape_a)
+        mesh_b = SurfaceCollisionMesh(shape_b)
+        manifold = detect_particle_contact(p_a, mesh_a, p_b, mesh_b, min_gap=0.08)
+        assert manifold.has_contact is True
+
+        domain = BoxDomain3D((16.0, 16.0, 16.0), BoundaryType.FINITE)
+        solver = RigidNURBSPackingSolver3D(min_spacing_ratio=0.04, iterations_max=400)
+        result = solver.solve([p_a, p_b], domain)
+        assert result.converged is True
+
+        report = verify_nurbs_packing_independent(
+            result.particles,
+            domain,
+            min_gap=0.08,
+            initial_signatures=[shape_a.rigidity_signature(), shape_b.rigidity_signature()],
+        )
+        assert report.passed is True
+        assert report.rigidity_preserved is True
+
+    def test_submicron_signed_distance_query_and_default_tol_wall_catch(self):
+        # 1. Sub-micron R_eq = 1e-7 signed distance query 0.01*R above a polar triangle centroid
+        r_sub = 1e-7
+        shape_sub = generate_nerds_nurbs_particle(
+            ParticleShapeDescriptor(equivalent_radius=r_sub, seed=41)
+        )
+        mesh_sub = SurfaceCollisionMesh(shape_sub)
+        tri_centroids = (mesh_sub.tri_v0 + mesh_sub.tri_v1 + mesh_sub.tri_v2) / 3.0
+        polar_idx = int(np.argmax(tri_centroids[:, 2]))
+        d_expected = 0.01 * r_sub
+        q_pt = tri_centroids[polar_idx] + d_expected * mesh_sub.tri_normals[polar_idx]
+
+        active, sd, _, _ = mesh_sub.query_signed_distance(
+            q_pt[np.newaxis, :], margin=0.2 * r_sub
+        )
+        assert bool(active[0]) is True
+        assert float(sd[0]) > 0.0
+        assert abs(float(sd[0]) - d_expected) / d_expected < 1e-2
+
+        # 2. R_eq = 1e-6 particle protruding 1.5e-6 outside FINITE wall caught with default tol=None
+        r_micro = 1e-6
+        shape_micro = generate_nerds_nurbs_particle(
+            ParticleShapeDescriptor(equivalent_radius=r_micro, seed=42)
+        )
+        dom_micro = BoxDomain3D((10e-6, 10e-6, 10e-6), BoundaryType.FINITE)
+        min_local_x = float(shape_micro.tessellate(24, 36)[0][:, 0].min())
+        # Place particle so its minimum world x sits at -1.5e-6
+        pos_x = -1.5e-6 - min_local_x
+        p_micro = RigidNURBSParticle3D(
+            0,
+            shape_micro,
+            np.array([pos_x, 5e-6, 5e-6]),
+            np.array([1.0, 0.0, 0.0, 0.0]),
+        )
+        rep = verify_nurbs_packing_independent([p_micro], dom_micro, min_gap=0.0, tol=None)
+        assert rep.passed is False
+        assert rep.max_boundary_violation >= 1.4e-6
+
+    def test_tight_chordal_bound_and_dense_hard_wall_symmetric_packing(self):
+        default_shape = generate_nerds_nurbs_particle(
+            ParticleShapeDescriptor(equivalent_radius=1.0, roughness=0.22, seed=42)
+        )
+        assert default_shape.chordal_error_bound < 0.08 * 1.0
+
+        rve = RigidNURBSPackingRVE3D()
+        rve.initialize_box_rve(
+            num_particles=8,
+            vf=0.26,
+            equivalent_radius=1.0,
+            boundary_type=BoundaryType.SYMMETRIC,
+            roughness=0.22,
+            angularity=0.45,
+            seed=33,
+        )
+        init_sigs = [p.shape.rigidity_signature() for p in rve.particles]
+        result = rve.solve(min_spacing_ratio=0.04, iterations_max=600)
+        assert result.converged is True
+
+        report = verify_nurbs_packing_independent(
+            result.particles,
+            rve.domain,
+            min_gap=0.08,
+            initial_signatures=init_sigs,
+        )
+        assert report.passed is True
+        assert len(report.intersecting_pairs) == 0
+        assert report.penetrating_point_count == 0
+        assert report.rigidity_preserved is True

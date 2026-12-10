@@ -58,6 +58,12 @@ def closest_points_paired(
     ac = c - a
     ap = points - a
 
+    ab_sq = ab[:, 0] * ab[:, 0] + ab[:, 1] * ab[:, 1] + ab[:, 2] * ab[:, 2]
+    ac_sq = ac[:, 0] * ac[:, 0] + ac[:, 1] * ac[:, 1] + ac[:, 2] * ac[:, 2]
+    edge_sq = np.maximum(ab_sq, ac_sq)
+    eps_l2 = np.maximum(1e-24 * edge_sq, 1e-300)
+    eps_l4 = np.maximum(1e-24 * edge_sq * edge_sq, 1e-300)
+
     d1 = ab[:, 0] * ap[:, 0] + ab[:, 1] * ap[:, 1] + ab[:, 2] * ap[:, 2]
     d2 = ac[:, 0] * ap[:, 0] + ac[:, 1] * ap[:, 1] + ac[:, 2] * ap[:, 2]
 
@@ -84,7 +90,8 @@ def closest_points_paired(
     m_ab = (~done) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
     if np.any(m_ab):
         denom = d1[m_ab] - d3[m_ab]
-        v = np.where(np.abs(denom) > 1e-30, d1[m_ab] / np.where(np.abs(denom) > 1e-30, denom, 1.0), 0.0)
+        valid = np.abs(denom) > eps_l2[m_ab]
+        v = np.where(valid, d1[m_ab] / np.where(valid, denom, 1.0), 0.0)
         closest[m_ab] = a[m_ab] + v[:, np.newaxis] * ab[m_ab]
         done |= m_ab
 
@@ -102,7 +109,8 @@ def closest_points_paired(
     m_ac = (~done) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
     if np.any(m_ac):
         denom = d2[m_ac] - d6[m_ac]
-        w = np.where(np.abs(denom) > 1e-30, d2[m_ac] / np.where(np.abs(denom) > 1e-30, denom, 1.0), 0.0)
+        valid = np.abs(denom) > eps_l2[m_ac]
+        w = np.where(valid, d2[m_ac] / np.where(valid, denom, 1.0), 0.0)
         closest[m_ac] = a[m_ac] + w[:, np.newaxis] * ac[m_ac]
         done |= m_ac
 
@@ -113,7 +121,8 @@ def closest_points_paired(
     m_bc = (~done) & (va <= 0.0) & (d43 >= 0.0) & (d56 >= 0.0)
     if np.any(m_bc):
         denom = d43[m_bc] + d56[m_bc]
-        w = np.where(np.abs(denom) > 1e-30, d43[m_bc] / np.where(np.abs(denom) > 1e-30, denom, 1.0), 0.0)
+        valid = np.abs(denom) > eps_l2[m_bc]
+        w = np.where(valid, d43[m_bc] / np.where(valid, denom, 1.0), 0.0)
         closest[m_bc] = b[m_bc] + w[:, np.newaxis] * (c[m_bc] - b[m_bc])
         done |= m_bc
 
@@ -121,9 +130,10 @@ def closest_points_paired(
     m_face = ~done
     if np.any(m_face):
         denom = va[m_face] + vb[m_face] + vc[m_face]
-        safe = np.where(np.abs(denom) > 1e-30, denom, 1.0)
-        v = np.where(np.abs(denom) > 1e-30, vb[m_face] / safe, 0.0)
-        w = np.where(np.abs(denom) > 1e-30, vc[m_face] / safe, 0.0)
+        valid = np.abs(denom) > eps_l4[m_face]
+        safe = np.where(valid, denom, 1.0)
+        v = np.where(valid, vb[m_face] / safe, 0.0)
+        w = np.where(valid, vc[m_face] / safe, 0.0)
         closest[m_face] = (
             a[m_face]
             + v[:, np.newaxis] * ab[m_face]
@@ -230,7 +240,7 @@ def _point_in_triangle_2d(
     dot11 = float(np.dot(v1, v1))
     dot12 = float(np.dot(v1, v2))
     denom = dot00 * dot11 - dot01 * dot01
-    if abs(denom) <= 1e-30:
+    if abs(denom) <= max(1e-24 * dot00 * dot11, 1e-300):
         return False
     inv = 1.0 / denom
     u = (dot11 * dot02 - dot01 * dot12) * inv
@@ -250,7 +260,9 @@ def _segments_intersect_2d(
     s = q2 - q1
     denom = float(r[0] * s[1] - r[1] * s[0])
     qp = q1 - p1
-    if abs(denom) <= 1e-30:
+    r2 = float(np.dot(r, r))
+    s2 = float(np.dot(s, s))
+    if abs(denom) <= max(1e-12 * math.sqrt(r2 * s2), 1e-300):
         return None
     t = float(qp[0] * s[1] - qp[1] * s[0]) / denom
     u = float(qp[0] * r[1] - qp[1] * r[0]) / denom
@@ -287,7 +299,7 @@ def _coplanar_tri_tri_test(
                 # Reconstruct 3D point along edge A[i] -> A[inext]
                 seg2 = A2[inext] - A2[i]
                 seg_len2 = float(np.dot(seg2, seg2))
-                t = float(np.dot(hit2d - A2[i], seg2) / seg_len2) if seg_len2 > 1e-30 else 0.5
+                t = float(np.dot(hit2d - A2[i], seg2) / seg_len2) if seg_len2 > 1e-300 else 0.5
                 t = max(0.0, min(1.0, t))
                 return True, A[i] + t * (A[inext] - A[i])
 
@@ -382,7 +394,7 @@ def moller_triangle_triangle_intersect(
             np.linalg.norm(a2 - a0, axis=1),
             np.linalg.norm(b1 - b0, axis=1),
             np.linalg.norm(b2 - b0, axis=1),
-            np.full(k, 1e-30, dtype=np.float64),
+            np.full(k, 1e-300, dtype=np.float64),
         ]
     )
     eps = 1e-12 * e_scale
@@ -539,6 +551,7 @@ class SurfaceCollisionMesh:
         self.equivalent_radius: float = float(metrics.equivalent_radius)
         self.radius_min: float = float(metrics.radius_min)
         self.radius_max: float = float(metrics.radius_max)
+        self.control_bounding_radius: float = float(shape.control_bounding_radius)
         self.volume: float = float(metrics.volume)
         self.chordal_error_bound: float = float(shape.chordal_error_bound)
         self.local_aabb_min: np.ndarray = np.min(verts, axis=0)
@@ -617,9 +630,10 @@ class SurfaceCollisionMesh:
 
         raw_fn = np.cross(self.tri_v1 - self.tri_v0, self.tri_v2 - self.tri_v0)
         fn_len = np.linalg.norm(raw_fn, axis=1)
+        fn_floor = max(1e-24 * (self.equivalent_radius**2), 1e-300)
         self.tri_normals: np.ndarray = np.where(
-            fn_len[:, np.newaxis] > 1e-30,
-            raw_fn / np.maximum(fn_len[:, np.newaxis], 1e-30),
+            fn_len[:, np.newaxis] > fn_floor,
+            raw_fn / np.maximum(fn_len[:, np.newaxis], fn_floor),
             np.array([0.0, 0.0, 1.0], dtype=np.float64),
         )
 
@@ -689,7 +703,9 @@ class SurfaceCollisionMesh:
             if np.any(definitely_in):
                 is_inside[in_aabb_idx[definitely_in]] = True
 
-            need_winding_local = (~definitely_in) & (r2 <= self._circumscribed_radius_sq + 1e-24)
+            need_winding_local = (~definitely_in) & (
+                r2 <= self._circumscribed_radius_sq * (1.0 + 1e-12) + 1e-300
+            )
             if np.any(need_winding_local):
                 w_idx = in_aabb_idx[need_winding_local]
                 winding = generalized_winding_number(pts[w_idx], self.vertices, self.triangles)
@@ -719,7 +735,9 @@ class SurfaceCollisionMesh:
             lmax = self.leaf_max[nearest_leaf]
             far_dx = np.maximum(np.abs(q_in - lmin), np.abs(q_in - lmax))
             upper_sq = np.einsum("ij,ij->i", far_dx, far_dx)
-            cand_leaf_mask[in_idx] |= leaf_dist_sq[in_idx] <= (upper_sq[:, np.newaxis] + 1e-24)
+            cand_leaf_mask[in_idx] |= leaf_dist_sq[in_idx] <= (
+                upper_sq[:, np.newaxis] * (1.0 + 1e-12) + 1e-300
+            )
 
         pt_leaf_rows, pt_leaf_cols = np.where(cand_leaf_mask)
         if len(pt_leaf_rows) == 0:
@@ -784,11 +802,11 @@ class SurfaceCollisionMesh:
             pts[act_idx] - chosen_cp,
         )
         vec_len = np.linalg.norm(vec, axis=1)
-        zero_tol = 1e-12 * max(self.equivalent_radius, 1e-30)
+        zero_tol = 1e-12 * max(self.equivalent_radius, 1e-300)
         use_vec = vec_len > zero_tol
         normals = np.where(
             use_vec[:, np.newaxis],
-            vec / np.maximum(vec_len[:, np.newaxis], 1e-30),
+            vec / np.maximum(vec_len[:, np.newaxis], 1e-300),
             tri_n,
         )
         outward_normals[act_idx] = normals
@@ -868,16 +886,18 @@ def detect_particle_contact(
         float(min_gap) + mesh_a.chordal_error_bound + mesh_b.chordal_error_bound
     )
 
-    # 1. Broad-phase bounding-sphere check
+    # 1. Exact conservative broad-phase bounding-sphere check (NURBS convex-hull bound from local origin)
     dx = float(pos_a[0] - pos_b[0])
     dy = float(pos_a[1] - pos_b[1])
     dz = float(pos_a[2] - pos_b[2])
-    center_dist_sq = dx * dx + dy * dy + dz * dz
-    max_reach = mesh_a.radius_max + mesh_b.radius_max + target_clearance
-    if center_dist_sq > max_reach * max_reach:
+    pos_dist_sq = dx * dx + dy * dy + dz * dz
+    max_reach = (
+        mesh_a.control_bounding_radius
+        + mesh_b.control_bounding_radius
+        + target_clearance
+    )
+    if pos_dist_sq > max_reach * max_reach:
         return ContactManifold(False, 0.0, [])
-    center_dist = math.sqrt(center_dist_sq)
-    center_vec = pos_a - pos_b
 
     if R_a is None:
         R_a = particle_a.rotation_matrix()
@@ -906,8 +926,14 @@ def detect_particle_contact(
     ):
         return ContactManifold(False, 0.0, [])
 
-    # Deep-overlap escape direction when centers are closer than 0.5*(r_min_a + r_min_b)
-    r_eq_scale = max(mesh_a.equivalent_radius, mesh_b.equivalent_radius, 1e-30)
+    # World-space volumetric centroids for deep-overlap detection and escape direction
+    centroid_a = pos_a + R_a @ mesh_a.centroid
+    centroid_b = pos_b + R_b @ mesh_b.centroid
+    center_vec = centroid_a - centroid_b
+    center_dist = float(np.linalg.norm(center_vec))
+
+    # Deep-overlap escape direction when centroids are closer than 0.5*(r_min_a + r_min_b)
+    r_eq_scale = max(mesh_a.equivalent_radius, mesh_b.equivalent_radius, 1e-300)
     deep_overlap = center_dist < 0.5 * (mesh_a.radius_min + mesh_b.radius_min)
     if center_dist > 1e-12 * r_eq_scale:
         escape_dir = center_vec / center_dist
@@ -1248,7 +1274,6 @@ def _independent_min_surface_distance(
     diff_vv = sub_a[:, np.newaxis, :] - sub_b[np.newaxis, :, :]
     d_upper = float(np.sqrt(np.min(np.einsum("ijk,ijk->ij", diff_vv, diff_vv))))
     search_rad = min(d_upper, cutoff)
-
     best_d = d_upper
 
     # Direction A vertices -> B triangles, then B vertices -> A triangles
@@ -1256,7 +1281,8 @@ def _independent_min_surface_distance(
         (verts_a, verts_b, tris_b, da_box, aabb_b_min, aabb_b_max),
         (verts_b, verts_a, tris_a, db_box, aabb_a_min, aabb_a_max),
     ):
-        cand_v_idx = np.flatnonzero(src_box_d <= search_rad + 1e-12)
+        pad = max(1e-12 * max(search_rad, d_upper, 1e-300), 1e-300)
+        cand_v_idx = np.flatnonzero(src_box_d <= search_rad + pad)
         if len(cand_v_idx) == 0:
             continue
         q_pts = src_verts[cand_v_idx]
@@ -1267,8 +1293,8 @@ def _independent_min_surface_distance(
         tmin = np.minimum(np.minimum(dv0, dv1), dv2)
         tmax = np.maximum(np.maximum(dv0, dv1), dv2)
 
-        q_min = np.min(q_pts, axis=0) - (search_rad + 1e-12)
-        q_max = np.max(q_pts, axis=0) + (search_rad + 1e-12)
+        q_min = np.min(q_pts, axis=0) - (search_rad + pad)
+        q_max = np.max(q_pts, axis=0) + (search_rad + pad)
         cand_t_idx = np.flatnonzero(np.all((tmax >= q_min) & (tmin <= q_max), axis=1))
         if len(cand_t_idx) == 0:
             continue
@@ -1284,7 +1310,7 @@ def _independent_min_surface_distance(
             ),
         )
         d2_pt_tbox = np.einsum("pti,pti->pt", d_pt_tbox, d_pt_tbox)
-        p_rows, t_cols = np.where(d2_pt_tbox <= (search_rad + 1e-12) ** 2)
+        p_rows, t_cols = np.where(d2_pt_tbox <= (search_rad + pad) ** 2)
         if len(p_rows) == 0:
             continue
 
@@ -1426,7 +1452,7 @@ def verify_nurbs_packing_independent(
     initial_signatures: Optional[Sequence[str]] = None,
     num_u: int = 24,
     num_v: int = 36,
-    tol: float = 1e-3,
+    tol: Optional[float] = None,
 ) -> NURBSVerificationReport:
     """Independently verify a 3D rigid NURBS particle packing configuration.
 
@@ -1441,8 +1467,24 @@ def verify_nurbs_packing_independent(
       4. Checks all ``FINITE`` and ``SYMMETRIC`` boundaries.
       5. Verifies strict rigidity (SHA-256 signatures, SO(3) orthogonality, and
          landmark pairwise distance preservation).
+
+    When ``tol`` is ``None``, defaults to a scale-invariant ``1e-3 * avg_r_eq``
+    (or ``1e-3`` if ``particles`` is empty).
     """
     n_p = len(particles)
+    if tol is None:
+        if n_p > 0:
+            avg_r_eq = float(
+                np.mean(
+                    [p.shape.compute_shape_metrics().equivalent_radius for p in particles]
+                )
+            )
+            tol_val = 1e-3 * avg_r_eq
+        else:
+            tol_val = 1e-3
+    else:
+        tol_val = float(tol)
+
     rigidity_ok = True
 
     if initial_signatures is not None:
@@ -1472,7 +1514,7 @@ def verify_nurbs_packing_independent(
         lm_wld = world_v[lm_idx]
         d_loc = np.linalg.norm(lm_loc[:, np.newaxis, :] - lm_loc[np.newaxis, :, :], axis=-1)
         d_wld = np.linalg.norm(lm_wld[:, np.newaxis, :] - lm_wld[np.newaxis, :, :], axis=-1)
-        r_scale = max(float(np.max(d_loc)), 1e-30)
+        r_scale = max(float(np.max(d_loc)), 1e-300)
         if float(np.max(np.abs(d_wld - d_loc))) > 1e-11 * r_scale:
             rigidity_ok = False
 
@@ -1525,11 +1567,11 @@ def verify_nurbs_packing_independent(
                 bmin = bmin_base + shift
                 bmax = bmax_base + shift
                 box_gap = _aabb_gap(amin, amax, bmin, bmax)
-                if box_gap > float(min_gap) + float(tol) and box_gap >= min_clearance:
+                if box_gap > float(min_gap) + tol_val and box_gap >= min_clearance:
                     continue
                 vb = vb_base if not np.any(shift) else (vb_base + shift[np.newaxis, :])
                 hit, pcnt, clear, pen = _verify_mesh_pair_independent(
-                    va, ta, amin, amax, vb, tb, bmin, bmax, min_gap, tol, min_clearance
+                    va, ta, amin, amax, vb, tb, bmin, bmax, min_gap, tol_val, min_clearance
                 )
                 if hit:
                     intersecting_pairs_set.add((particles[i].index, particles[j].index))
@@ -1552,11 +1594,11 @@ def verify_nurbs_packing_independent(
                 bmin = amin + shift
                 bmax = amax + shift
                 box_gap = _aabb_gap(amin, amax, bmin, bmax)
-                if box_gap > float(min_gap) + float(tol) and box_gap >= min_clearance:
+                if box_gap > float(min_gap) + tol_val and box_gap >= min_clearance:
                     continue
                 vb = va + shift[np.newaxis, :]
                 hit, pcnt, clear, pen = _verify_mesh_pair_independent(
-                    va, ta, amin, amax, vb, ta, bmin, bmax, min_gap, tol, min_clearance
+                    va, ta, amin, amax, vb, ta, bmin, bmax, min_gap, tol_val, min_clearance
                 )
                 if hit:
                     intersecting_pairs_set.add((particles[i].index, particles[i].index))
@@ -1590,10 +1632,10 @@ def verify_nurbs_packing_independent(
                     mirror_max[j],
                 )
                 box_gap = _aabb_gap(amin, amax, bmin, bmax)
-                if box_gap > float(min_gap) + float(tol) and box_gap >= min_clearance:
+                if box_gap > float(min_gap) + tol_val and box_gap >= min_clearance:
                     continue
                 hit, pcnt, clear, pen = _verify_mesh_pair_independent(
-                    va, ta, amin, amax, vb, tb, bmin, bmax, min_gap, tol, min_clearance
+                    va, ta, amin, amax, vb, tb, bmin, bmax, min_gap, tol_val, min_clearance
                 )
                 if hit:
                     intersecting_pairs_set.add((particles[i].index, particles[j].index))
@@ -1604,12 +1646,12 @@ def verify_nurbs_packing_independent(
                     max_penetration = pen
 
     intersecting_pairs = sorted(intersecting_pairs_set)
-    clearance_ok = (min_clearance >= float(min_gap) - float(tol)) if n_p > 0 else True
+    clearance_ok = (min_clearance >= float(min_gap) - tol_val) if n_p > 0 else True
     passed = bool(
         len(intersecting_pairs) == 0
         and total_pen_points == 0
         and clearance_ok
-        and max_boundary_violation <= float(tol)
+        and max_boundary_violation <= tol_val
         and rigidity_ok
     )
 
