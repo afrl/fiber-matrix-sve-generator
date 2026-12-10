@@ -1,0 +1,1338 @@
+"""3D deformable cylinder packing using coupled Uzawa contact-force & Euler-Bernoulli relaxation."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import math
+from typing import Callable, Dict, List, Optional, Tuple, Union
+
+import numpy as np
+
+from fiber_matrix.models.beam import BeamEndCondition
+from fiber_matrix.models.boundary import BoundaryType
+from fiber_matrix.models.boundary_3d import BoxDomain3D, PlanarBoundary3D
+from fiber_matrix.models.cylinder_3d import DeformableCylinder3D
+
+
+def closest_points_between_segments(
+    p0: Union[Sequence[float], np.ndarray],
+    p1: Union[Sequence[float], np.ndarray],
+    q0: Union[Sequence[float], np.ndarray],
+    q1: Union[Sequence[float], np.ndarray],
+) -> Tuple[float, float, float, np.ndarray, np.ndarray]:
+    """Compute exact closest points and distance between two 3D line segments.
+
+    Handles skew, intersecting, parallel (overlapping and disjoint), collinear,
+    endpoint-clamped, and degenerate zero-length segments cleanly without NaN.
+
+    Returns
+    -------
+    Tuple[float, float, float, np.ndarray, np.ndarray]
+        ``(dist, u, v, cp_p, cp_q)`` with ``u, v in [0, 1]``.
+    """
+    a0 = np.asarray(p0, dtype=np.float64)
+    a1 = np.asarray(p1, dtype=np.float64)
+    b0 = np.asarray(q0, dtype=np.float64)
+    b1 = np.asarray(q1, dtype=np.float64)
+
+    d1 = a1 - a0
+    d2 = b1 - b0
+    r = a0 - b0
+
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+
+    eps = 1e-15
+    if a <= eps and e <= eps:
+        u = 0.0
+        v = 0.0
+    elif a <= eps:
+        u = 0.0
+        v = min(1.0, max(0.0, f / e))
+    elif e <= eps:
+        v = 0.0
+        c = float(np.dot(d1, r))
+        u = min(1.0, max(0.0, -c / a))
+    else:
+        c = float(np.dot(d1, r))
+        b = float(np.dot(d1, d2))
+        denom = a * e - b * b
+
+        if denom <= 1e-14 * a * e:
+            # Parallel or collinear segments: pick midpoint of overlap interval if any.
+            u_q0 = -c / a
+            u_q1 = (-c + b) / a
+            u_lo = min(u_q0, u_q1)
+            u_hi = max(u_q0, u_q1)
+            ov_lo = max(0.0, u_lo)
+            ov_hi = min(1.0, u_hi)
+            if ov_lo <= ov_hi:
+                u = 0.5 * (ov_lo + ov_hi)
+            elif u_hi < 0.0:
+                u = 0.0
+            else:
+                u = 1.0
+            v = min(1.0, max(0.0, (b * u + f) / e))
+        else:
+            u = min(1.0, max(0.0, (b * f - c * e) / denom))
+            t_nom = b * u + f
+            if t_nom < 0.0:
+                v = 0.0
+                u = min(1.0, max(0.0, -c / a))
+            elif t_nom > e:
+                v = 1.0
+                u = min(1.0, max(0.0, (b - c) / a))
+            else:
+                v = t_nom / e
+
+    cp_p = a0 + u * d1
+    cp_q = b0 + v * d2
+    dist = float(np.linalg.norm(cp_p - cp_q))
+    return dist, u, v, cp_p, cp_q
+
+
+def _closest_points_polylines_matrix(
+    pts_a: np.ndarray, pts_b: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized exact segment-to-segment distances between two 3D polylines.
+
+    Parameters
+    ----------
+    pts_a : np.ndarray
+        Shape ``(Ma, 3)`` polyline vertices (``Na = Ma - 1`` segments).
+    pts_b : np.ndarray
+        Shape ``(Mb, 3)`` polyline vertices (``Nb = Mb - 1`` segments).
+
+    Returns
+    -------
+    Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ``(dist, u, v, diff)`` where ``dist, u, v`` have shape ``(Na, Nb)``
+        and ``diff = cp_a - cp_b`` has shape ``(Na, Nb, 3)``.
+    """
+    p0 = pts_a[:-1, np.newaxis, :]
+    d1 = (pts_a[1:] - pts_a[:-1])[:, np.newaxis, :]
+    q0 = pts_b[:-1][np.newaxis, :, :]
+    d2 = (pts_b[1:] - pts_b[:-1])[np.newaxis, :, :]
+
+    r = p0 - q0
+    a = np.sum(d1 * d1, axis=2)  # (Na, 1)
+    e = np.sum(d2 * d2, axis=2)  # (1, Nb)
+    b = np.sum(d1 * d2, axis=2)  # (Na, Nb)
+    c = np.sum(d1 * r, axis=2)   # (Na, Nb)
+    f = np.sum(d2 * r, axis=2)   # (Na, Nb)
+    denom = a * e - b * b
+
+    eps = 1e-15
+    deg_a = a <= eps
+    deg_e = e <= eps
+    safe_a = np.where(deg_a, 1.0, a)
+    safe_e = np.where(deg_e, 1.0, e)
+
+    par_mask = denom <= 1e-14 * a * e
+    safe_denom = np.where(par_mask, 1.0, denom)
+
+    # General non-parallel branch
+    u_np = np.clip((b * f - c * e) / safe_denom, 0.0, 1.0)
+    t_nom = b * u_np + f
+    v_np = np.clip(t_nom / safe_e, 0.0, 1.0)
+    u_np = np.where(
+        t_nom < 0.0,
+        np.clip(-c / safe_a, 0.0, 1.0),
+        np.where(t_nom > e, np.clip((b - c) / safe_a, 0.0, 1.0), u_np),
+    )
+
+    # Parallel / collinear branch
+    u_q0 = -c / safe_a
+    u_q1 = (-c + b) / safe_a
+    u_lo = np.minimum(u_q0, u_q1)
+    u_hi = np.maximum(u_q0, u_q1)
+    ov_lo = np.maximum(0.0, u_lo)
+    ov_hi = np.minimum(1.0, u_hi)
+    u_par = np.where(
+        ov_lo <= ov_hi,
+        0.5 * (ov_lo + ov_hi),
+        np.where(u_hi < 0.0, 0.0, 1.0),
+    )
+    v_par = np.clip((b * u_par + f) / safe_e, 0.0, 1.0)
+
+    u = np.where(par_mask, u_par, u_np)
+    v = np.where(par_mask, v_par, v_np)
+
+    # Degenerate guards
+    if np.any(deg_a) or np.any(deg_e):
+        u = np.where(deg_a, 0.0, np.where(deg_e, np.clip(-c / safe_a, 0.0, 1.0), u))
+        v = np.where(deg_e, 0.0, np.where(deg_a, np.clip(f / safe_e, 0.0, 1.0), v))
+
+    diff = r + u[:, :, np.newaxis] * d1 - v[:, :, np.newaxis] * d2
+    dist = np.linalg.norm(diff, axis=2)
+    return dist, u, v, diff
+
+
+def _fallback_unit_normal(dir_a: np.ndarray, idx_a: int, idx_b: int) -> np.ndarray:
+    """Deterministic unit separation normal perpendicular to ``dir_a`` for coincident centers."""
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(dir_a[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    n = ref - float(np.dot(ref, dir_a)) * dir_a
+    norm = float(np.linalg.norm(n))
+    if norm <= 1e-12:
+        n = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        n /= norm
+    # Deterministic angular twist by pair indices to avoid symmetric deadlocks.
+    angle = 0.61803398875 * math.pi * (idx_a * 7 + idx_b * 13 + 1)
+    perp = np.cross(dir_a, n)
+    p_norm = float(np.linalg.norm(perp))
+    if p_norm > 1e-12:
+        perp /= p_norm
+        n = math.cos(angle) * n + math.sin(angle) * perp
+        n /= float(np.linalg.norm(n))
+    return n
+
+
+def _project_out_normals(vec: np.ndarray, normals: List[np.ndarray]) -> np.ndarray:
+    """Remove components of ``vec`` along each unit normal in ``normals``."""
+    out = vec.copy()
+    for n in normals:
+        out -= float(np.dot(out, n)) * n
+    return out
+
+
+@dataclass
+class CylinderPackingResult:
+    """Summary and outputs of a 3D deformable cylinder packing solve."""
+
+    converged: bool
+    iterations: int
+    max_overlap: float
+    max_boundary_violation: float
+    mean_max_deflection: float
+    max_deflection: float
+    total_bending_energy: float
+    mean_max_curvature: float
+    mean_misalignment_deg: float
+    mean_rms_tangent_misalignment_deg: float
+    mean_max_bending_angle_deg: float
+    volume_fraction: float
+    cylinders: List[DeformableCylinder3D]
+
+
+@dataclass
+class CylinderVerificationReport:
+    """Independent dense verification report for 3D deformable cylinder packing."""
+
+    passed: bool
+    max_overlap: float
+    max_boundary_violation: float
+    max_equilibrium_residual: float
+    min_clearance: float
+    overlapping_pairs: List[Tuple[int, int]] = field(default_factory=list)
+    boundary_violations: List[Tuple[int, str]] = field(default_factory=list)
+
+
+class DeformableCylinderPackingSolver3D:
+    """Coupled compliance-normalized Uzawa contact-force & Euler-Bernoulli solver."""
+
+    def __init__(
+        self,
+        min_spacing_ratio: float = 0.05,
+        iterations_max: int = 800,
+        bending_relaxation: float = 0.25,
+        rigid_mobility: float = 0.35,
+        samples_per_element: int = 2,
+        tol: float = 1e-6,
+        iteration_callback: Optional[Callable[[int, float, float], None]] = None,
+    ) -> None:
+        if not math.isfinite(min_spacing_ratio) or min_spacing_ratio < 0.0:
+            raise ValueError("min_spacing_ratio must be finite and >= 0.")
+        if iterations_max < 1:
+            raise ValueError("iterations_max must be >= 1.")
+        if not (0.0 < bending_relaxation <= 0.5):
+            raise ValueError("bending_relaxation must be in (0, 0.5].")
+        if not (0.0 <= rigid_mobility <= 1.0):
+            raise ValueError("rigid_mobility must be in [0, 1].")
+        if samples_per_element < 1:
+            raise ValueError("samples_per_element must be >= 1.")
+        if tol <= 0.0:
+            raise ValueError("tol must be > 0.")
+
+        self.min_spacing_ratio: float = float(min_spacing_ratio)
+        self.iterations_max: int = int(iterations_max)
+        self.bending_relaxation: float = float(bending_relaxation)
+        self.rigid_mobility: float = float(rigid_mobility)
+        self.samples_per_element: int = int(samples_per_element)
+        self.tol: float = float(tol)
+        self.iteration_callback = iteration_callback
+
+    def solve(
+        self,
+        cylinders: Sequence[DeformableCylinder3D],
+        domain: BoxDomain3D,
+    ) -> CylinderPackingResult:
+        """Iteratively resolve overlaps and boundary violations via coupled bending & translation."""
+        cyl_list = list(cylinders)
+        n_cyl = len(cyl_list)
+        if n_cyl == 0:
+            return CylinderPackingResult(
+                converged=True,
+                iterations=0,
+                max_overlap=0.0,
+                max_boundary_violation=0.0,
+                mean_max_deflection=0.0,
+                max_deflection=0.0,
+                total_bending_energy=0.0,
+                mean_max_curvature=0.0,
+                mean_misalignment_deg=0.0,
+                mean_rms_tangent_misalignment_deg=0.0,
+                mean_max_bending_angle_deg=0.0,
+                volume_fraction=0.0,
+                cylinders=[],
+            )
+
+        avg_radius = float(np.mean([c.radius for c in cyl_list]))
+        min_gap = 2.0 * avg_radius * self.min_spacing_ratio
+
+        # Precompute polyline sample grids per cylinder.
+        s_grids: List[np.ndarray] = []
+        s_mids_grids: List[np.ndarray] = []
+        for c in cyl_list:
+            n_seg = c.beam.num_elements * self.samples_per_element
+            s_arr = np.linspace(0.0, c.length, n_seg + 1)
+            s_grids.append(s_arr)
+            s_mids_grids.append(0.5 * (s_arr[:-1] + s_arr[1:]))
+
+        # Detect SYMMETRIC-snapped aligned cylinders once at start.
+        sym_boundaries: List[PlanarBoundary3D] = [
+            b for b in domain.boundaries if b.type is BoundaryType.SYMMETRIC
+        ]
+        fin_boundaries: List[PlanarBoundary3D] = [
+            b for b in domain.boundaries if b.type is BoundaryType.FINITE
+        ]
+        non_periodic_boundaries: List[PlanarBoundary3D] = fin_boundaries + sym_boundaries
+
+        snapped_faces: List[set] = [set() for _ in range(n_cyl)]
+        snapped_normals: List[List[np.ndarray]] = [[] for _ in range(n_cyl)]
+        for i, c in enumerate(cyl_list):
+            for b in sym_boundaries:
+                sd_mid = abs(float(b.get_signed_distance(c.midpoint)))
+                tn = abs(float(np.dot(c.direction, b.inward_normal)))
+                if sd_mid <= 1e-6 and tn <= 1e-6:
+                    snapped_faces[i].add(b.name)
+                    snapped_normals[i].append(b.inward_normal.copy())
+                    # Snap midpoint exactly onto plane.
+                    c.midpoint = c.midpoint - float(b.get_signed_distance(c.midpoint)) * b.inward_normal
+
+        # Ensure initial beam solutions are consistent with current loads and midpoints wrapped.
+        for c in cyl_list:
+            c.midpoint = domain.wrap_point(c.midpoint)
+            c.solve_beam()
+
+        periodic_shifts = domain.get_periodic_shifts(include_zero=True)
+        shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
+        shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < 1e-15
+
+        omega_bend = self.bending_relaxation
+        omega_rigid = 0.65
+        mu_rigid = self.rigid_mobility
+
+        clean_passes = 0
+        converged = False
+        iterations_done = 0
+        last_max_overlap = 0.0
+        last_max_bviol = 0.0
+
+        for it in range(1, self.iterations_max + 1):
+            iterations_done = it
+
+            # 1. Evaluate deformed polylines, exact mid-segment Hermite sagitta pads, and AABBs.
+            polylines: List[np.ndarray] = []
+            sagitta_pads: List[float] = []
+            aabbs_min: List[np.ndarray] = []
+            aabbs_max: List[np.ndarray] = []
+            for i, c in enumerate(cyl_list):
+                pts = c.get_centerline_points(s_grids[i])
+                pts_mid_exact = c.get_centerline_points(s_mids_grids[i])
+                pts_mid_chord = 0.5 * (pts[:-1] + pts[1:])
+                sag = float(np.max(np.linalg.norm(pts_mid_exact - pts_mid_chord, axis=1)))
+                polylines.append(pts)
+                sagitta_pads.append(sag)
+                pad = c.radius + sag
+                aabbs_min.append(pts.min(axis=0) - pad)
+                aabbs_max.append(pts.max(axis=0) + pad)
+
+            # Track per-element minimum surplus clearance for stale load unloading.
+            elem_min_surplus: List[np.ndarray] = [
+                np.full(c.beam.num_elements, np.inf, dtype=np.float64) for c in cyl_list
+            ]
+
+            # Collect active contacts before applying normalized increments.
+            # Pair contact tuple: (i, j, s_i, s_j, normal_j_to_i, delta, unif_i, unif_j, is_self)
+            pair_contacts: List[
+                Tuple[int, int, float, float, np.ndarray, float, float, float, bool]
+            ] = []
+            # Wall contact tuple: (i, s_i, inward_normal, delta, unif_i)
+            wall_contacts: List[Tuple[int, float, np.ndarray, float, float]] = []
+            contact_counts = np.zeros(n_cyl, dtype=np.int64)
+
+            max_overlap = 0.0
+            max_bviol = 0.0
+
+            # 2. Pairwise cylinder-cylinder checks across all periodic shifts (including self-periodic).
+            for i in range(n_cyl):
+                ci = cyl_list[i]
+                pts_i = polylines[i]
+                min_i = aabbs_min[i]
+                max_i = aabbs_max[i]
+                r_i = ci.radius
+                sag_i = sagitta_pads[i]
+                spe = self.samples_per_element
+                seg_len_i = ci.length / float(len(pts_i) - 1)
+
+                for j in range(i, n_cyl):
+                    cj = cyl_list[j]
+                    pts_j_base = polylines[j]
+                    min_j_base = aabbs_min[j]
+                    max_j_base = aabbs_max[j]
+                    r_j = cj.radius
+                    sag_j = sagitta_pads[j]
+                    seg_len_j = cj.length / float(len(pts_j_base) - 1)
+
+                    base_clear = r_i + r_j + min_gap
+                    thresh = base_clear + sag_i + sag_j + 0.5 * self.tol
+                    broad_margin = min_gap + 0.1 * max(r_i, r_j) + 0.5 * self.tol
+                    is_self = i == j
+
+                    # Vectorized AABB broad-phase across all periodic shifts.
+                    shifted_min_j = min_j_base[np.newaxis, :] + shifts_arr
+                    shifted_max_j = max_j_base[np.newaxis, :] + shifts_arr
+                    cand_mask = np.all(
+                        (max_i[np.newaxis, :] + broad_margin) >= shifted_min_j, axis=1
+                    ) & np.all(
+                        (shifted_max_j + broad_margin) >= min_i[np.newaxis, :], axis=1
+                    )
+                    if is_self:
+                        cand_mask = cand_mask & (~shift_is_zero)
+                    cand_indices = np.nonzero(cand_mask)[0]
+
+                    for s_idx in cand_indices:
+                        shift = shifts_arr[s_idx]
+                        pts_j = pts_j_base if shift_is_zero[s_idx] else (pts_j_base + shift)
+                        dist_mat, u_mat, v_mat, diff_mat = _closest_points_polylines_matrix(
+                            pts_i, pts_j
+                        )
+
+                        # Update element surplus clearance for unloading.
+                        surplus_mat = dist_mat - thresh
+                        min_per_seg_i = np.min(surplus_mat, axis=1)
+                        # Reshape (num_elements, spe) -> min over samples_per_element
+                        min_per_elem_i = np.min(
+                            min_per_seg_i.reshape(ci.beam.num_elements, spe), axis=1
+                        )
+                        np.minimum(elem_min_surplus[i], min_per_elem_i, out=elem_min_surplus[i])
+                        if not is_self:
+                            min_per_seg_j = np.min(surplus_mat, axis=0)
+                            min_per_elem_j = np.min(
+                                min_per_seg_j.reshape(cj.beam.num_elements, spe), axis=1
+                            )
+                            np.minimum(elem_min_surplus[j], min_per_elem_j, out=elem_min_surplus[j])
+
+                        # Report physical overlap (including sagitta padding for exact Hermite safety)
+                        min_dist_val = float(np.min(dist_mat))
+                        phys_ov = (base_clear + sag_i + sag_j) - min_dist_val
+                        if phys_ov > max_overlap:
+                            max_overlap = phys_ov
+
+                        if min_dist_val >= thresh:
+                            continue
+
+                        # Uniform-span overlap component (pure rigid-body mode when entire span overlaps).
+                        unif_i = (
+                            max(0.0, float(np.min(thresh - np.min(dist_mat, axis=1))))
+                            if (mu_rigid > 0.0 and not is_self)
+                            else 0.0
+                        )
+                        unif_j = (
+                            max(0.0, float(np.min(thresh - np.min(dist_mat, axis=0))))
+                            if (mu_rigid > 0.0 and not is_self)
+                            else 0.0
+                        )
+
+                        # Collect worst contact per segment of i and per segment of j (deduplicated)
+                        # to avoid O(N_seg^2) duplicate contact multiplication on parallel segments.
+                        selected_pairs = set()
+                        best_j_for_i = np.argmin(dist_mat, axis=1)
+                        for ei in range(dist_mat.shape[0]):
+                            ej = int(best_j_for_i[ei])
+                            if dist_mat[ei, ej] < thresh:
+                                selected_pairs.add((ei, ej))
+                        if not is_self:
+                            best_i_for_j = np.argmin(dist_mat, axis=0)
+                            for ej in range(dist_mat.shape[1]):
+                                ei = int(best_i_for_j[ej])
+                                if dist_mat[ei, ej] < thresh:
+                                    selected_pairs.add((ei, ej))
+
+                        for ei, ej in selected_pairs:
+                            d_val = float(dist_mat[ei, ej])
+                            delta = thresh - d_val
+                            if delta <= 0.0:
+                                continue
+                            if d_val > 1e-12:
+                                normal = diff_mat[ei, ej] / d_val
+                            else:
+                                normal = _fallback_unit_normal(ci.direction, i, j)
+                            s_i = (ei + float(u_mat[ei, ej])) * seg_len_i
+                            s_j = (ej + float(v_mat[ei, ej])) * seg_len_j
+                            pair_contacts.append(
+                                (i, j, s_i, s_j, normal, delta, unif_i, unif_j, is_self)
+                            )
+                            contact_counts[i] += 1
+                            if is_self:
+                                contact_counts[i] += 1
+                            else:
+                                contact_counts[j] += 1
+
+            # 3. FINITE and SYMMETRIC boundary checks.
+            for i, c in enumerate(cyl_list):
+                if not non_periodic_boundaries:
+                    break
+                pts = polylines[i]
+                tans = c.get_centerline_tangents(s_grids[i])
+                sag_i = sagitta_pads[i]
+                spe = self.samples_per_element
+
+                for b in non_periodic_boundaries:
+                    if b.name in snapped_faces[i]:
+                        continue
+                    sd = b.get_signed_distance(pts)
+                    tn = tans @ b.inward_normal
+                    r_eff = c.radius * np.sqrt(np.maximum(0.0, 1.0 - tn * tn))
+                    gap_offset = 0.5 * min_gap if b.type is BoundaryType.SYMMETRIC else 0.0
+                    phys_target = r_eff + gap_offset + sag_i
+                    solver_target = phys_target + 0.5 * self.tol
+
+                    phys_viol = float(np.max(phys_target - sd))
+                    if phys_viol > max_bviol:
+                        max_bviol = phys_viol
+
+                    # Update element surplus clearance from walls.
+                    pt_surplus = sd - solver_target
+                    seg_surplus = np.minimum(pt_surplus[:-1], pt_surplus[1:])
+                    elem_surplus = np.min(seg_surplus.reshape(c.beam.num_elements, spe), axis=1)
+                    np.minimum(elem_min_surplus[i], elem_surplus, out=elem_min_surplus[i])
+
+                    viols = solver_target - sd
+                    hit_indices = np.nonzero(viols > 0.0)[0]
+                    unif_wall = max(0.0, float(np.min(viols))) if mu_rigid > 0.0 else 0.0
+                    for idx_pt in hit_indices:
+                        wall_contacts.append(
+                            (
+                                i,
+                                float(s_grids[i][idx_pt]),
+                                b.inward_normal,
+                                float(viols[idx_pt]),
+                                unif_wall,
+                            )
+                        )
+                        contact_counts[i] += 1
+
+            last_max_overlap = max_overlap
+            last_max_bviol = max_bviol
+
+            if self.iteration_callback is not None:
+                self.iteration_callback(it, max_overlap, max_bviol)
+
+            is_clean = max_overlap <= self.tol and max_bviol <= self.tol
+
+            if is_clean:
+                clean_passes += 1
+                if clean_passes >= 2:
+                    converged = True
+                    break
+                continue
+
+            clean_passes = 0
+
+            # 4. Accumulate compliance-normalized bending loads and rigid-body shifts.
+            rigid_shifts = np.zeros((n_cyl, 3), dtype=np.float64)
+
+            for i, j, s_i, s_j, normal, delta, unif_i, unif_j, is_self in pair_contacts:
+                ci = cyl_list[i]
+                cj = cyl_list[j]
+                if is_self:
+                    # Rigid shift cannot separate a cylinder from its own periodic image;
+                    # apply opposing transverse bending loads at s_i and s_j.
+                    mi = max(int(contact_counts[i]), 1)
+                    self._apply_contact_step(
+                        ci,
+                        s_i,
+                        normal,
+                        0.5 * delta,
+                        0.0,
+                        mi,
+                        omega_bend,
+                        0.0,
+                        0.0,
+                        rigid_shifts[i],
+                        snapped_normals[i],
+                    )
+                    self._apply_contact_step(
+                        ci,
+                        s_j,
+                        -normal,
+                        0.5 * delta,
+                        0.0,
+                        mi,
+                        omega_bend,
+                        0.0,
+                        0.0,
+                        rigid_shifts[i],
+                        snapped_normals[i],
+                    )
+                else:
+                    w_i = cj.radius / (ci.radius + cj.radius)
+                    w_j = ci.radius / (ci.radius + cj.radius)
+                    # If one cylinder is snapped perpendicular to the contact normal, shift weight to the other.
+                    n_i = _project_out_normals(normal, snapped_normals[i]) if snapped_normals[i] else normal
+                    n_j = _project_out_normals(-normal, snapped_normals[j]) if snapped_normals[j] else -normal
+                    norm_ni = float(np.linalg.norm(n_i))
+                    norm_nj = float(np.linalg.norm(n_j))
+                    if norm_ni < 1e-10 and norm_nj >= 1e-10:
+                        w_i, w_j = 0.0, 1.0
+                    elif norm_nj < 1e-10 and norm_ni >= 1e-10:
+                        w_i, w_j = 1.0, 0.0
+
+                    if w_i > 0.0:
+                        self._apply_contact_step(
+                            ci,
+                            s_i,
+                            normal,
+                            w_i * delta,
+                            w_i * min(unif_i, delta),
+                            max(int(contact_counts[i]), 1),
+                            omega_bend,
+                            omega_rigid,
+                            mu_rigid,
+                            rigid_shifts[i],
+                            snapped_normals[i],
+                        )
+                    if w_j > 0.0:
+                        self._apply_contact_step(
+                            cj,
+                            s_j,
+                            -normal,
+                            w_j * delta,
+                            w_j * min(unif_j, delta),
+                            max(int(contact_counts[j]), 1),
+                            omega_bend,
+                            omega_rigid,
+                            mu_rigid,
+                            rigid_shifts[j],
+                            snapped_normals[j],
+                        )
+
+            for i, s_i, inward_n, delta, unif_wall in wall_contacts:
+                ci = cyl_list[i]
+                self._apply_contact_step(
+                    ci,
+                    s_i,
+                    inward_n,
+                    delta,
+                    min(unif_wall, delta),
+                    max(int(contact_counts[i]), 1),
+                    omega_bend,
+                    omega_rigid,
+                    mu_rigid,
+                    rigid_shifts[i],
+                    snapped_normals[i],
+                )
+
+            # 5. Decay stale bending loads on well-separated nodes.
+            self._unload_stale_loads(cyl_list, elem_min_surplus)
+
+            # 6. Apply rigid translations, wrap periodic midpoints, enforce snapped symmetry planes, solve beams.
+            for i, c in enumerate(cyl_list):
+                if snapped_normals[i]:
+                    shift_i = _project_out_normals(rigid_shifts[i], snapped_normals[i])
+                    self._enforce_snapped_plane_loads(c, snapped_normals[i])
+                else:
+                    shift_i = rigid_shifts[i]
+                if np.any(shift_i != 0.0):
+                    c.translate(shift_i)
+                # Keep snapped midpoints strictly on their symmetry planes.
+                for b in sym_boundaries:
+                    if b.name in snapped_faces[i]:
+                        sd_m = float(b.get_signed_distance(c.midpoint))
+                        if sd_m != 0.0:
+                            c.midpoint = c.midpoint - sd_m * b.inward_normal
+                c.midpoint = domain.wrap_point(c.midpoint)
+                c.solve_beam()
+
+        return self._build_result(
+            cyl_list, domain, converged, iterations_done, last_max_overlap, last_max_bviol
+        )
+
+    @staticmethod
+    def _apply_contact_step(
+        cyl: DeformableCylinder3D,
+        s: float,
+        normal: np.ndarray,
+        target_disp: float,
+        uniform_disp: float,
+        contact_count: int,
+        omega_bend: float,
+        omega_rigid: float,
+        mu_rigid: float,
+        rigid_shift_accum: np.ndarray,
+        snapped_normals: List[np.ndarray],
+    ) -> None:
+        """Apply compliance-normalized bending load and rigid-body shift for one contact."""
+        eff_n = _project_out_normals(normal, snapped_normals) if snapped_normals else normal
+        eff_norm = float(np.linalg.norm(eff_n))
+        if eff_norm < 1e-12:
+            return
+        n_unit = eff_n / eff_norm
+        c_max = cyl.beam.max_compliance
+        c_loc = cyl.beam.local_compliance(s)
+        c_floor = 1e-6 * c_max
+
+        # Transverse fraction of contact normal (beam bending cannot resolve axial overlap).
+        n_e1 = float(np.dot(n_unit, cyl.beam.e1))
+        n_e2 = float(np.dot(n_unit, cyl.beam.e2))
+        n_perp_sq = n_e1 * n_e1 + n_e2 * n_e2
+
+        # Decompose target_disp into uniform-span rigid component and non-uniform differential component.
+        diff_disp = max(0.0, target_disp - uniform_disp)
+
+        if mu_rigid > 0.0:
+            # Smoothly transfer resolution to rigid translation near pinned/clamped supports
+            # or when contact is predominantly axial.
+            support_factor = min(1.0, max(0.0, c_loc / (1e-4 * c_max))) if c_max > 0.0 else 0.0
+            bend_authority = support_factor * n_perp_sq
+            alpha_bend = bend_authority * (1.0 - mu_rigid)
+            alpha_rigid = 1.0 - alpha_bend
+            rigid_disp = uniform_disp + alpha_rigid * diff_disp
+            bend_disp = alpha_bend * diff_disp
+        else:
+            rigid_disp = 0.0
+            bend_disp = target_disp if (c_loc > 1e-12 * c_max and n_perp_sq > 1e-10) else 0.0
+
+        inv_m = 1.0 / float(contact_count)
+        if bend_disp > 0.0 and c_max > 0.0:
+            denom = max(c_loc, c_floor)
+            delta_f = (omega_bend * bend_disp * inv_m) / denom
+            cyl.apply_point_load(s, delta_f * n_unit)
+
+        if rigid_disp > 0.0:
+            rigid_shift_accum += (omega_rigid * rigid_disp * inv_m) * n_unit
+
+    @staticmethod
+    def _enforce_snapped_plane_loads(
+        cyl: DeformableCylinder3D, snapped_normals: List[np.ndarray]
+    ) -> None:
+        """Zero out nodal loads along any snapped symmetry plane normal."""
+        for n in snapped_normals:
+            n1 = float(np.dot(cyl.beam.e1, n))
+            n2 = float(np.dot(cyl.beam.e2, n))
+            n_sq = n1 * n1 + n2 * n2
+            if n_sq > 1e-12:
+                proj = (n1 * cyl.nodal_loads_1 + n2 * cyl.nodal_loads_2) / n_sq
+                cyl.nodal_loads_1 -= n1 * proj
+                cyl.nodal_loads_2 -= n2 * proj
+
+    @staticmethod
+    def _unload_stale_loads(
+        cyl_list: List[DeformableCylinder3D],
+        elem_min_surplus: List[np.ndarray],
+    ) -> bool:
+        """Safely decay stale nodal contact loads on well-separated nodes without overshooting."""
+        any_changed = False
+        for i, c in enumerate(cyl_list):
+            if (
+                float(np.max(np.abs(c.nodal_loads_1))) < 1e-14
+                and float(np.max(np.abs(c.nodal_loads_2))) < 1e-14
+            ):
+                continue
+            surplus_e = elem_min_surplus[i]
+            n_nodes = c.beam.num_nodes
+            n_elems = c.beam.num_elements
+            thresh = 0.05 * c.radius
+
+            for k in range(n_nodes):
+                if k == 0:
+                    node_surp = float(surplus_e[0])
+                elif k == n_elems:
+                    node_surp = float(surplus_e[n_elems - 1])
+                else:
+                    node_surp = float(min(surplus_e[k - 1], surplus_e[k]))
+
+                if node_surp <= thresh:
+                    continue
+
+                idx0 = 2 * k
+                idx1 = idx0 + 2
+                l1 = c.nodal_loads_1[idx0:idx1]
+                l2 = c.nodal_loads_2[idx0:idx1]
+                mag = max(float(np.max(np.abs(l1))), float(np.max(np.abs(l2))))
+                if mag <= 0.0:
+                    continue
+
+                # Cap decay step so deflection reduction stays strictly inside node_surp.
+                w_k = math.hypot(float(c.dofs_1[idx0]), float(c.dofs_2[idx0]))
+                if math.isfinite(node_surp) and w_k > 1e-12:
+                    max_frac = 0.35 * node_surp / w_k
+                    factor = max(0.85, 1.0 - min(0.15, max_frac))
+                else:
+                    factor = 0.85
+
+                l1 *= factor
+                l2 *= factor
+                if float(np.max(np.abs(l1))) < 1e-14:
+                    l1.fill(0.0)
+                if float(np.max(np.abs(l2))) < 1e-14:
+                    l2.fill(0.0)
+                if mag > 1e-12:
+                    any_changed = True
+        return any_changed
+
+    @staticmethod
+    def _build_result(
+        cyl_list: List[DeformableCylinder3D],
+        domain: BoxDomain3D,
+        converged: bool,
+        iterations: int,
+        max_overlap: float,
+        max_bviol: float,
+    ) -> CylinderPackingResult:
+        max_defs = [c.max_deflection() for c in cyl_list]
+        energies = [c.bending_energy() for c in cyl_list]
+        curvatures = [c.max_curvature() for c in cyl_list]
+        misaligns = [c.effective_misalignment_angle() for c in cyl_list]
+        rms_tans = [c.rms_tangent_misalignment_deg() for c in cyl_list]
+        bend_angs = [c.max_bending_angle_deg() for c in cyl_list]
+        total_fiber_vol = sum(math.pi * (c.radius**2) * c.length for c in cyl_list)
+
+        return CylinderPackingResult(
+            converged=converged,
+            iterations=iterations,
+            max_overlap=max(0.0, float(max_overlap)),
+            max_boundary_violation=max(0.0, float(max_bviol)),
+            mean_max_deflection=float(np.mean(max_defs)),
+            max_deflection=float(np.max(max_defs)),
+            total_bending_energy=float(np.sum(energies)),
+            mean_max_curvature=float(np.mean(curvatures)),
+            mean_misalignment_deg=float(np.mean(misaligns)),
+            mean_rms_tangent_misalignment_deg=float(np.mean(rms_tans)),
+            mean_max_bending_angle_deg=float(np.mean(bend_angs)),
+            volume_fraction=float(total_fiber_vol / domain.volume),
+            cylinders=cyl_list,
+        )
+
+
+class DeformableCylinderRVE3D:
+    """High-level facade for generating and packing 3D deformable cylinder RVEs."""
+
+    def __init__(self) -> None:
+        self.domain: Optional[BoxDomain3D] = None
+        self.cylinders: List[DeformableCylinder3D] = []
+        self.last_result: Optional[CylinderPackingResult] = None
+
+    def initialize_box_rve(
+        self,
+        num_fibers: int,
+        vf: float,
+        avg_diam: float,
+        box_dims: Optional[Sequence[float]] = None,
+        aspect_ratios: Sequence[float] = (1.0, 1.0, 1.5),
+        fiber_length: Optional[float] = None,
+        fiber_length_ratio: float = 0.65,
+        diam_std_dev: float = 0.0,
+        boundary_type: Union[
+            BoundaryType,
+            Sequence[BoundaryType],
+            Mapping[str, BoundaryType],
+        ] = BoundaryType.PERIODIC,
+        misalignment_std_deg: float = 0.0,
+        max_misalignment_deg: float = 30.0,
+        youngs_modulus: float = 1.0,
+        end_condition: BeamEndCondition = BeamEndCondition.SIMPLY_SUPPORTED,
+        num_elements: int = 10,
+        foundation_stiffness: float = 0.0,
+        radii: Optional[Sequence[float]] = None,
+        initial_midpoints: Optional[Sequence[Sequence[float]]] = None,
+        initial_orientations: Optional[Sequence[Sequence[float]]] = None,
+        seed: Optional[int] = None,
+    ) -> "DeformableCylinderRVE3D":
+        """Initialize a 3D box RVE of deformable cylinders with validated geometry."""
+        if isinstance(num_fibers, bool) or not isinstance(num_fibers, (int, np.integer)) or num_fibers < 1:
+            raise ValueError(f"num_fibers must be an integer >= 1, got {num_fibers!r}.")
+        n_fib = int(num_fibers)
+
+        vf_val = float(vf)
+        if not math.isfinite(vf_val) or not (0.0 < vf_val < 1.0):
+            raise ValueError(f"vf must be finite in (0, 1), got {vf!r}.")
+
+        avg_d = float(avg_diam)
+        if not math.isfinite(avg_d) or avg_d <= 0.0:
+            raise ValueError(f"avg_diam must be finite and > 0, got {avg_diam!r}.")
+
+        d_std = float(diam_std_dev)
+        if not math.isfinite(d_std) or d_std < 0.0:
+            raise ValueError(f"diam_std_dev must be finite and >= 0, got {diam_std_dev!r}.")
+
+        rho = float(fiber_length_ratio)
+        if not math.isfinite(rho) or not (0.0 < rho < 1.0):
+            raise ValueError(f"fiber_length_ratio must be finite in (0, 1), got {fiber_length_ratio!r}.")
+
+        if fiber_length is not None:
+            fl_val = float(fiber_length)
+            if not math.isfinite(fl_val) or fl_val <= 0.0:
+                raise ValueError(f"fiber_length must be finite and > 0, got {fiber_length!r}.")
+        else:
+            fl_val = None
+
+        ar = np.asarray(aspect_ratios, dtype=np.float64)
+        if ar.shape != (3,) or not np.all(np.isfinite(ar)) or not np.all(ar > 0.0):
+            raise ValueError("aspect_ratios must contain 3 strictly positive finite numbers.")
+
+        mis_std = float(misalignment_std_deg)
+        max_mis = float(max_misalignment_deg)
+        if not math.isfinite(mis_std) or mis_std < 0.0:
+            raise ValueError("misalignment_std_deg must be finite and >= 0.")
+        if not math.isfinite(max_mis) or not (0.0 <= max_mis < 90.0):
+            raise ValueError("max_misalignment_deg must be finite in [0, 90).")
+
+        rng = np.random.default_rng(seed)
+
+        # 1. Radii
+        if radii is not None:
+            radii_arr = np.asarray(radii, dtype=np.float64)
+            if radii_arr.shape != (n_fib,) or not np.all(np.isfinite(radii_arr)) or not np.all(radii_arr > 0.0):
+                raise ValueError("radii must be a 1D sequence of positive finite values of length num_fibers.")
+        elif d_std == 0.0:
+            radii_arr = np.full(n_fib, 0.5 * avg_d, dtype=np.float64)
+        else:
+            diams = np.empty(n_fib, dtype=np.float64)
+            min_d = 0.2 * avg_d
+            for k in range(n_fib):
+                d_val = float(rng.normal(avg_d, d_std))
+                while d_val < min_d:
+                    d_val = float(rng.normal(avg_d, d_std))
+                diams[k] = d_val
+            radii_arr = 0.5 * diams
+
+        # 2. Orientations
+        directions = np.empty((n_fib, 3), dtype=np.float64)
+        if initial_orientations is not None:
+            if len(initial_orientations) != n_fib:
+                raise ValueError("initial_orientations must have length num_fibers.")
+            for k, orient in enumerate(initial_orientations):
+                arr_o = np.asarray(orient, dtype=np.float64)
+                if arr_o.shape == (2,):
+                    th, ph = float(arr_o[0]), float(arr_o[1])
+                    directions[k] = [
+                        math.sin(th) * math.cos(ph),
+                        math.sin(th) * math.sin(ph),
+                        math.cos(th),
+                    ]
+                elif arr_o.shape == (3,):
+                    nrm = float(np.linalg.norm(arr_o))
+                    if nrm <= 0.0 or not np.all(np.isfinite(arr_o)):
+                        raise ValueError("Orientation direction vectors must be finite and non-zero.")
+                    directions[k] = arr_o / nrm
+                else:
+                    raise ValueError("Each orientation must be (theta, phi) or a 3D vector.")
+        elif mis_std == 0.0:
+            directions[:, 0] = 0.0
+            directions[:, 1] = 0.0
+            directions[:, 2] = 1.0
+        else:
+            for k in range(n_fib):
+                if max_mis == 0.0:
+                    th_deg = 0.0
+                else:
+                    th_deg = abs(float(rng.normal(0.0, mis_std)))
+                    while th_deg > max_mis:
+                        th_deg = abs(float(rng.normal(0.0, mis_std)))
+                th = math.radians(th_deg)
+                ph = float(rng.uniform(0.0, 2.0 * math.pi))
+                directions[k] = [
+                    math.sin(th) * math.cos(ph),
+                    math.sin(th) * math.sin(ph),
+                    math.cos(th),
+                ]
+
+        # 3. Resolve box_dims and fiber_length using exact non-circular volume-fraction formulas.
+        sum_area = float(np.sum(np.pi * (radii_arr**2)))
+        ax, ay, az = float(ar[0]), float(ar[1]), float(ar[2])
+
+        if box_dims is None:
+            if fl_val is None:
+                scale = math.sqrt((rho * sum_area) / (vf_val * ax * ay))
+                resolved_dims = (scale * ax, scale * ay, scale * az)
+                resolved_length = rho * resolved_dims[2]
+            else:
+                v_box = (sum_area * fl_val) / vf_val
+                scale = (v_box / (ax * ay * az)) ** (1.0 / 3.0)
+                resolved_dims = (scale * ax, scale * ay, scale * az)
+                resolved_length = fl_val
+        else:
+            resolved_dims_arr = np.asarray(box_dims, dtype=np.float64)
+            if (
+                resolved_dims_arr.shape != (3,)
+                or not np.all(np.isfinite(resolved_dims_arr))
+                or not np.all(resolved_dims_arr > 0.0)
+            ):
+                raise ValueError("box_dims must contain 3 strictly positive finite values.")
+            resolved_dims = (
+                float(resolved_dims_arr[0]),
+                float(resolved_dims_arr[1]),
+                float(resolved_dims_arr[2]),
+            )
+            resolved_length = fl_val if fl_val is not None else (rho * resolved_dims[2])
+
+        domain = BoxDomain3D(resolved_dims, boundary_type=boundary_type)
+
+        # 4. Validate geometric fit against Lz for the chosen z-boundary types.
+        lz = float(domain.dims[2])
+        b_bot = domain.face_map["bottom"].type
+        b_top = domain.face_map["top"].type
+        for k in range(n_fib):
+            cos_t = abs(float(directions[k, 2]))
+            sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+            r_k = float(radii_arr[k])
+            if b_bot is BoundaryType.PERIODIC:
+                if resolved_length * cos_t + 2.0 * r_k >= lz:
+                    raise ValueError(
+                        f"Fiber length {resolved_length} with radius {r_k} cannot clear "
+                        f"self-periodic image in periodic Lz={lz}."
+                    )
+            else:
+                if resolved_length * cos_t + 2.0 * r_k * sin_t >= lz:
+                    raise ValueError(
+                        f"Fiber length {resolved_length} with radius {r_k} does not fit "
+                        f"inside non-periodic Lz={lz} ({b_bot.name}/{b_top.name})."
+                    )
+
+        # 5. Initial midpoints.
+        if initial_midpoints is not None:
+            mids = np.asarray(initial_midpoints, dtype=np.float64)
+            if mids.shape != (n_fib, 3) or not np.all(np.isfinite(mids)):
+                raise ValueError("initial_midpoints must have shape (num_fibers, 3) with finite values.")
+        else:
+            mids = np.empty((n_fib, 3), dtype=np.float64)
+            aligned_mode = mis_std == 0.0 and initial_orientations is None
+            for k in range(n_fib):
+                r_k = float(radii_arr[k])
+                d_k = directions[k]
+                for axis in range(3):
+                    if domain.periodic_axes[axis]:
+                        if axis == 2 and aligned_mode:
+                            mids[k, axis] = float(domain.center[axis])
+                        else:
+                            mids[k, axis] = float(
+                                rng.uniform(domain.origin[axis], domain.max_corner[axis])
+                            )
+                    else:
+                        if axis == 2 and aligned_mode:
+                            mids[k, axis] = float(domain.center[axis])
+                        else:
+                            comp = abs(float(d_k[axis]))
+                            sin_a = math.sqrt(max(0.0, 1.0 - comp * comp))
+                            half_span = 0.5 * resolved_length * comp + r_k * sin_a
+                            b_min = domain.boundaries[2 * axis]
+                            b_max = domain.boundaries[2 * axis + 1]
+                            pad_lo = 0.05 * r_k if b_min.type is BoundaryType.SYMMETRIC else 0.0
+                            pad_hi = 0.05 * r_k if b_max.type is BoundaryType.SYMMETRIC else 0.0
+                            lo = float(domain.origin[axis]) + half_span + pad_lo
+                            hi = float(domain.max_corner[axis]) - half_span - pad_hi
+                            if lo < hi:
+                                mids[k, axis] = float(rng.uniform(lo, hi))
+                            else:
+                                mids[k, axis] = float(domain.center[axis])
+
+        cylinders = [
+            DeformableCylinder3D(
+                index=k,
+                midpoint=mids[k],
+                direction=directions[k],
+                length=resolved_length,
+                radius=float(radii_arr[k]),
+                youngs_modulus=youngs_modulus,
+                end_condition=end_condition,
+                num_elements=num_elements,
+                foundation_stiffness=foundation_stiffness,
+            )
+            for k in range(n_fib)
+        ]
+
+        self.domain = domain
+        self.cylinders = cylinders
+        self.last_result = None
+        return self
+
+    def solve(
+        self,
+        min_spacing_ratio: float = 0.05,
+        iterations_max: int = 800,
+        bending_relaxation: float = 0.25,
+        rigid_mobility: float = 0.35,
+        samples_per_element: int = 2,
+        tol: float = 1e-6,
+        iteration_callback: Optional[Callable[[int, float, float], None]] = None,
+    ) -> CylinderPackingResult:
+        """Run the coupled deformable cylinder packing solver on the initialized RVE."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before solve().")
+        solver = DeformableCylinderPackingSolver3D(
+            min_spacing_ratio=min_spacing_ratio,
+            iterations_max=iterations_max,
+            bending_relaxation=bending_relaxation,
+            rigid_mobility=rigid_mobility,
+            samples_per_element=samples_per_element,
+            tol=tol,
+            iteration_callback=iteration_callback,
+        )
+        result = solver.solve(self.cylinders, self.domain)
+        self.last_result = result
+        return result
+
+
+def _sample_cylinder_surface_rings(
+    pts: np.ndarray, tans: np.ndarray, radius: float, ring_points: int = 16
+) -> np.ndarray:
+    """Sample circumferential surface rings around a deformed cylinder centerline."""
+    m = pts.shape[0]
+    angles = np.linspace(0.0, 2.0 * math.pi, ring_points, endpoint=False)
+    cos_a = np.cos(angles)[np.newaxis, :, np.newaxis]
+    sin_a = np.sin(angles)[np.newaxis, :, np.newaxis]
+
+    # Build orthonormal cross-section frame (u, v) at each centerline sample.
+    use_x = np.abs(tans[:, 0]) < 0.9
+    ref = np.where(
+        use_x[:, np.newaxis],
+        np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    )
+    proj = np.sum(ref * tans, axis=1, keepdims=True)
+    u = ref - proj * tans
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    v = np.cross(tans, u)
+    v /= np.linalg.norm(v, axis=1, keepdims=True)
+
+    rings = (
+        pts[:, np.newaxis, :]
+        + radius * (cos_a * u[:, np.newaxis, :] + sin_a * v[:, np.newaxis, :])
+    )
+    return rings.reshape(m * ring_points, 3)
+
+
+def verify_cylinder_packing(
+    cylinders: Sequence[DeformableCylinder3D],
+    domain: BoxDomain3D,
+    min_gap: float = 0.0,
+    surface_samples_per_cylinder: int = 64,
+    tol: float = 1e-4,
+) -> CylinderVerificationReport:
+    """Independently verify pairwise clearance, boundaries, mirrors, and beam equilibrium."""
+    cyl_list = list(cylinders)
+    n_cyl = len(cyl_list)
+    if n_cyl == 0:
+        return CylinderVerificationReport(
+            passed=True,
+            max_overlap=0.0,
+            max_boundary_violation=0.0,
+            max_equilibrium_residual=0.0,
+            min_clearance=float("inf"),
+        )
+
+    n_samples = max(int(surface_samples_per_cylinder), 32)
+    pts_list: List[np.ndarray] = []
+    tans_list: List[np.ndarray] = []
+    surf_list: List[np.ndarray] = []
+    aabbs_min: List[np.ndarray] = []
+    aabbs_max: List[np.ndarray] = []
+
+    max_eq_res = 0.0
+    for c in cyl_list:
+        eq_res = c.verify_beam_equilibrium()
+        if eq_res > max_eq_res:
+            max_eq_res = eq_res
+
+        s_vals = np.linspace(0.0, c.length, n_samples)
+        pts = c.get_centerline_points(s_vals)
+        tans = c.get_centerline_tangents(s_vals)
+        surf = _sample_cylinder_surface_rings(pts, tans, c.radius, ring_points=16)
+
+        pts_list.append(pts)
+        tans_list.append(tans)
+        surf_list.append(surf)
+        aabbs_min.append(pts.min(axis=0) - c.radius)
+        aabbs_max.append(pts.max(axis=0) + c.radius)
+
+    max_bviol = 0.0
+    boundary_violations: List[Tuple[int, str]] = []
+    snapped_map: Dict[Tuple[int, str], bool] = {}
+    sym_min_margin: Dict[Tuple[int, str], float] = {}
+
+    # 1. Check FINITE and SYMMETRIC boundary compliance on centerline + circumferential rings.
+    for i, c in enumerate(cyl_list):
+        pts = pts_list[i]
+        tans = tans_list[i]
+        surf = surf_list[i]
+        for b in domain.boundaries:
+            if b.type is BoundaryType.PERIODIC:
+                continue
+            sd_cl = b.get_signed_distance(pts)
+            tn = tans @ b.inward_normal
+            r_eff = c.radius * np.sqrt(np.maximum(0.0, 1.0 - tn * tn))
+            sd_surf = b.get_signed_distance(surf)
+
+            if b.type is BoundaryType.FINITE:
+                viol_cl = float(np.max(r_eff - sd_cl))
+                viol_surf = float(np.max(-sd_surf))
+                viol = max(0.0, viol_cl, viol_surf)
+                if viol > max_bviol:
+                    max_bviol = viol
+                if viol > tol:
+                    boundary_violations.append((c.index, b.name))
+            elif b.type is BoundaryType.SYMMETRIC:
+                is_snapped = (
+                    float(np.max(np.abs(sd_cl))) <= tol
+                    and float(np.max(np.abs(tn))) <= tol
+                )
+                snapped_map[(i, b.name)] = is_snapped
+                # Minimum inward surface distance from plane b.
+                min_margin = min(float(np.min(sd_cl - r_eff)), float(np.min(sd_surf)))
+                sym_min_margin[(i, b.name)] = min_margin
+                if not is_snapped:
+                    viol = max(0.0, 0.5 * min_gap - min_margin)
+                    if viol > max_bviol:
+                        max_bviol = viol
+                    if viol > tol:
+                        boundary_violations.append((c.index, b.name))
+
+    # 2. Check pairwise clearance across all periodic shifts (including self-periodic i == j, shift != 0).
+    periodic_shifts = domain.get_periodic_shifts(include_zero=True)
+    shifts_arr = np.asarray(periodic_shifts, dtype=np.float64)
+    shift_is_zero = np.linalg.norm(shifts_arr, axis=1) < 1e-15
+
+    max_overlap = 0.0
+    min_clearance = float("inf")
+    overlapping_pairs_set = set()
+
+    for i in range(n_cyl):
+        ci = cyl_list[i]
+        pts_i = pts_list[i]
+        min_i = aabbs_min[i]
+        max_i = aabbs_max[i]
+
+        for j in range(i, n_cyl):
+            cj = cyl_list[j]
+            pts_j_base = pts_list[j]
+            min_j_base = aabbs_min[j]
+            max_j_base = aabbs_max[j]
+            r_sum = ci.radius + cj.radius
+            is_self = i == j
+
+            shifted_min_j = min_j_base[np.newaxis, :] + shifts_arr
+            shifted_max_j = max_j_base[np.newaxis, :] + shifts_arr
+            gap_vec = np.maximum(
+                0.0,
+                np.maximum(min_i[np.newaxis, :] - shifted_max_j, shifted_min_j - max_i[np.newaxis, :]),
+            )
+            aabb_dists = np.linalg.norm(gap_vec, axis=1)
+            cand_mask = (aabb_dists <= min_gap + tol) | (aabb_dists < min_clearance)
+            if is_self:
+                cand_mask = cand_mask & (~shift_is_zero)
+
+            for s_idx in np.nonzero(cand_mask)[0]:
+                if aabb_dists[s_idx] > min_gap + tol and aabb_dists[s_idx] >= min_clearance:
+                    continue
+                pts_j = pts_j_base if shift_is_zero[s_idx] else (pts_j_base + shifts_arr[s_idx])
+                dist_mat, _, _, _ = _closest_points_polylines_matrix(pts_i, pts_j)
+                min_dist = float(np.min(dist_mat))
+                clearance = min_dist - r_sum
+                if clearance < min_clearance:
+                    min_clearance = clearance
+                overlap = (r_sum + min_gap) - min_dist
+                if overlap > max_overlap:
+                    max_overlap = overlap
+                if overlap > tol:
+                    overlapping_pairs_set.add((ci.index, cj.index))
+
+    # 3. Check SYMMETRIC mirror images (both distinct pairs and self-mirror for non-snapped cylinders).
+    sym_boundaries = [b for b in domain.boundaries if b.type is BoundaryType.SYMMETRIC]
+    for b in sym_boundaries:
+        ref_pts_list = [b.reflect_point(pts) for pts in pts_list]
+        ref_aabbs_min = [rp.min(axis=0) - cyl_list[k].radius for k, rp in enumerate(ref_pts_list)]
+        ref_aabbs_max = [rp.max(axis=0) + cyl_list[k].radius for k, rp in enumerate(ref_pts_list)]
+
+        for i in range(n_cyl):
+            ci = cyl_list[i]
+            pts_i = pts_list[i]
+            min_i = aabbs_min[i]
+            max_i = aabbs_max[i]
+            m_i = sym_min_margin[(i, b.name)]
+
+            for j in range(i, n_cyl):
+                if i == j and snapped_map[(i, b.name)]:
+                    continue
+                cj = cyl_list[j]
+                m_j = sym_min_margin[(j, b.name)]
+                r_sum = ci.radius + cj.radius
+                pts_j_ref_base = ref_pts_list[j]
+                min_j_ref_base = ref_aabbs_min[j]
+                max_j_ref_base = ref_aabbs_max[j]
+
+                # Plane b separates i and mirror_b(j) by at least (m_i + m_j) whenever both lie inward.
+                plane_sep_lb = (m_i + m_j) if (m_i >= 0.0 and m_j >= 0.0) else -float("inf")
+
+                shifted_min_j = min_j_ref_base[np.newaxis, :] + shifts_arr
+                shifted_max_j = max_j_ref_base[np.newaxis, :] + shifts_arr
+                gap_vec = np.maximum(
+                    0.0,
+                    np.maximum(min_i[np.newaxis, :] - shifted_max_j, shifted_min_j - max_i[np.newaxis, :]),
+                )
+                aabb_dists = np.linalg.norm(gap_vec, axis=1)
+                cand_mask = (aabb_dists <= min_gap + tol) | (aabb_dists < min_clearance)
+
+                for s_idx in np.nonzero(cand_mask)[0]:
+                    if aabb_dists[s_idx] > min_gap + tol and aabb_dists[s_idx] >= min_clearance:
+                        continue
+                    pts_j_ref = (
+                        pts_j_ref_base
+                        if shift_is_zero[s_idx]
+                        else (pts_j_ref_base + shifts_arr[s_idx])
+                    )
+                    dist_mat, _, _, _ = _closest_points_polylines_matrix(pts_i, pts_j_ref)
+                    min_dist = float(np.min(dist_mat))
+                    capsule_clearance = min_dist - r_sum
+                    # Flat-ended cylinder clearance cannot be smaller than separating-plane margin.
+                    eff_clearance = max(capsule_clearance, plane_sep_lb)
+                    if eff_clearance < min_clearance:
+                        min_clearance = eff_clearance
+                    overlap = min_gap - eff_clearance
+                    if overlap > max_overlap:
+                        max_overlap = overlap
+                    if overlap > tol:
+                        overlapping_pairs_set.add((ci.index, cj.index))
+
+    eq_tol = max(1e-7, tol) if tol < 1e-7 else 1e-7
+    passed = (
+        max_overlap <= tol
+        and max_bviol <= tol
+        and max_eq_res <= eq_tol
+        and len(overlapping_pairs_set) == 0
+        and len(boundary_violations) == 0
+    )
+
+    return CylinderVerificationReport(
+        passed=passed,
+        max_overlap=max(0.0, float(max_overlap)),
+        max_boundary_violation=max(0.0, float(max_bviol)),
+        max_equilibrium_residual=float(max_eq_res),
+        min_clearance=float(min_clearance),
+        overlapping_pairs=sorted(overlapping_pairs_set),
+        boundary_violations=boundary_violations,
+    )
