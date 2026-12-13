@@ -1138,12 +1138,17 @@ def detect_boundary_contacts(
     domain: BoxDomain3D,
     min_gap: float = 0.0,
     wall_clearance: float = 0.0,
+    *,
+    enforce_finite_walls: bool = True,
+    enforce_symmetric_walls: bool = True,
 ) -> List[ContactPoint]:
     """Detect contacts between a particle's surface and all FINITE / SYMMETRIC box faces.
 
-    - ``FINITE`` face target signed distance: ``wall_clearance + chordal_error_bound``.
+    - ``FINITE`` face target signed distance: ``wall_clearance + chordal_error_bound``
+      (skipped when ``enforce_finite_walls=False``).
     - ``SYMMETRIC`` face target signed distance: ``0.5 * min_gap + chordal_error_bound``
-      (ensuring zero overlap and full ``min_gap`` clearance against its mirror image).
+      (ensuring zero overlap and full ``min_gap`` clearance against its mirror image;
+      skipped when ``enforce_symmetric_walls=False``).
     """
     world_verts = particle.transform_points(mesh.vertices)
     pad = mesh.chordal_error_bound
@@ -1153,8 +1158,12 @@ def detect_boundary_contacts(
         if face.type is BoundaryType.PERIODIC:
             continue
         if face.type is BoundaryType.FINITE:
+            if not enforce_finite_walls:
+                continue
             target = float(wall_clearance) + pad
         elif face.type is BoundaryType.SYMMETRIC:
+            if not enforce_symmetric_walls:
+                continue
             target = 0.5 * float(min_gap) + pad
         else:
             continue

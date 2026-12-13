@@ -51,6 +51,8 @@ STANDALONE_3D_BUILDERS = [
     "examples/continuous_cylinders_3d.py",
     "examples/nurbs_particles_periodic_3d.py",
     "examples/nurbs_particles_mixed_3d.py",
+    "examples/voids_in_cylinders_periodic_3d.py",
+    "examples/voids_in_nurbs_coalesced_3d.py",
 ]
 
 GALLERY_3D_SCRIPT = "examples/generate_gallery_3d.py"
@@ -171,14 +173,16 @@ class TestReadme3DQuickStartSnippets:
         for idx, block in enumerate(py_blocks):
             ast.parse(block, filename=f"README.md#python-block-{idx}")
 
-        # Identify the new 3D Quick Start blocks (deformable cylinders & rigid NURBS)
+        # Identify the 3D Quick Start blocks (deformable cylinders, rigid NURBS, & voids)
         blocks_3d = [
             block
             for block in py_blocks
-            if ("DeformableCylinderRVE3D" in block) or ("RigidNURBSPackingRVE3D" in block)
+            if ("DeformableCylinderRVE3D" in block)
+            or ("RigidNURBSPackingRVE3D" in block)
+            or ("VoidPackingRVE3D" in block)
         ]
-        assert len(blocks_3d) == 2, (
-            f"Expected 2 3D Quick Start Python blocks in README.md, found {len(blocks_3d)}"
+        assert len(blocks_3d) == 3, (
+            f"Expected 3 3D Quick Start Python blocks in README.md, found {len(blocks_3d)}"
         )
 
         try:

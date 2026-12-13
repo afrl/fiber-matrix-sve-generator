@@ -35,11 +35,12 @@ from fiber_matrix.visualization.plotting_3d import (
     draw_cylinders_3d,
     draw_mesh_3d,
     draw_nurbs_particles_3d,
+    draw_voids_3d,
     load_3d_mesh_for_plotting,
 )
 
 
-_VALID_VIEWER_MODES = ("cylinders", "nurbs", "mesh")
+_VALID_VIEWER_MODES = ("cylinders", "nurbs", "voids", "mesh")
 
 _TOGGLE_NAME_MAP: Dict[str, str] = {
     "ghosts": "show_ghosts",
@@ -48,6 +49,8 @@ _TOGGLE_NAME_MAP: Dict[str, str] = {
     "show_box": "show_box",
     "centerlines": "show_centerlines",
     "show_centerlines": "show_centerlines",
+    "voids": "show_voids",
+    "show_voids": "show_voids",
     "wireframe": "show_wireframe",
     "show_wireframe": "show_wireframe",
     "matrix": "show_matrix",
@@ -93,6 +96,7 @@ class InteractiveViewer3D:
         *,
         cylinders: Optional[Sequence[DeformableCylinder3D]] = None,
         particles: Optional[Sequence[RigidNURBSParticle3D]] = None,
+        voids: Optional[Sequence[RigidNURBSParticle3D]] = None,
         domain: Optional[BoxDomain3D] = None,
         mesh: Optional[Union[str, Path, Mesh3DPlotData]] = None,
         figsize: Tuple[float, float] = (10.2, 6.8),
@@ -104,6 +108,7 @@ class InteractiveViewer3D:
         show_ghosts: bool = True,
         show_box: bool = True,
         show_centerlines: bool = False,
+        show_voids: bool = True,
         show_wireframe: bool = True,
         show_matrix: bool = True,
         show_inclusions: bool = True,
@@ -131,6 +136,9 @@ class InteractiveViewer3D:
         elif mode == "nurbs":
             if particles is None or domain is None:
                 raise ValueError("mode='nurbs' requires both 'particles' and 'domain'.")
+        elif mode == "voids":
+            if voids is None or domain is None:
+                raise ValueError("mode='voids' requires both 'voids' and 'domain'.")
         elif mode == "mesh":
             if mesh is None:
                 raise ValueError("mode='mesh' requires 'mesh'.")
@@ -138,6 +146,7 @@ class InteractiveViewer3D:
         self.mode: str = mode
         self._cylinders: List[DeformableCylinder3D] = list(cylinders) if cylinders is not None else []
         self._particles: List[RigidNURBSParticle3D] = list(particles) if particles is not None else []
+        self._voids: List[RigidNURBSParticle3D] = list(voids) if voids is not None else []
         self._domain: Optional[BoxDomain3D] = domain
         self._render_kwargs: Dict[str, Any] = dict(render_kwargs) if render_kwargs is not None else {}
 
@@ -167,6 +176,7 @@ class InteractiveViewer3D:
             "show_ghosts": bool(show_ghosts),
             "show_box": bool(show_box),
             "show_centerlines": bool(show_centerlines),
+            "show_voids": bool(show_voids),
             "show_wireframe": bool(show_wireframe),
             "show_matrix": bool(show_matrix),
             "show_inclusions": bool(show_inclusions),
@@ -186,13 +196,27 @@ class InteractiveViewer3D:
     def _build_widgets(self) -> None:
         """Create mode-specific Matplotlib widgets and connect callbacks."""
         if self.mode == "cylinders":
-            self._toggle_labels = ("Ghosts", "Box", "Centerlines")
+            labels = ["Ghosts", "Box", "Centerlines"]
             actives = [
                 self.state["show_ghosts"],
                 self.state["show_box"],
                 self.state["show_centerlines"],
             ]
+            if self._voids:
+                labels.append("Voids")
+                actives.append(self.state["show_voids"])
+            self._toggle_labels = tuple(labels)
         elif self.mode == "nurbs":
+            labels = ["Ghosts", "Box"]
+            actives = [
+                self.state["show_ghosts"],
+                self.state["show_box"],
+            ]
+            if self._voids:
+                labels.append("Voids")
+                actives.append(self.state["show_voids"])
+            self._toggle_labels = tuple(labels)
+        elif self.mode == "voids":
             self._toggle_labels = ("Ghosts", "Box")
             actives = [
                 self.state["show_ghosts"],
@@ -304,6 +328,8 @@ class InteractiveViewer3D:
                     "show_periodic_ghosts": bool(self.state["show_ghosts"]),
                     "show_domain_box": bool(self.state["show_box"]),
                     "show_centerlines": bool(self.state["show_centerlines"]),
+                    "voids": self._voids if self._voids else None,
+                    "show_voids": bool(self.state["show_voids"]),
                     "elev": float(self.state["elev"]),
                     "azim": float(self.state["azim"]),
                     "alpha": float(self.state["alpha"]),
@@ -321,6 +347,8 @@ class InteractiveViewer3D:
                     "ax": self.ax,
                     "show_periodic_ghosts": bool(self.state["show_ghosts"]),
                     "show_domain_box": bool(self.state["show_box"]),
+                    "voids": self._voids if self._voids else None,
+                    "show_voids": bool(self.state["show_voids"]),
                     "elev": float(self.state["elev"]),
                     "azim": float(self.state["azim"]),
                     "alpha": float(self.state["alpha"]),
@@ -329,6 +357,23 @@ class InteractiveViewer3D:
             if self._title is not None and "title" not in kwargs:
                 kwargs["title"] = self._title
             draw_nurbs_particles_3d(self._particles, self._domain, **kwargs)
+        elif self.mode == "voids":
+            assert self._domain is not None
+            kwargs = dict(self._render_kwargs)
+            kwargs.update(
+                {
+                    "fig": self.fig,
+                    "ax": self.ax,
+                    "show_periodic_ghosts": bool(self.state["show_ghosts"]),
+                    "show_domain_box": bool(self.state["show_box"]),
+                    "elev": float(self.state["elev"]),
+                    "azim": float(self.state["azim"]),
+                    "alpha": float(self.state["alpha"]),
+                }
+            )
+            if self._title is not None and "title" not in kwargs:
+                kwargs["title"] = self._title
+            draw_voids_3d(self._voids, self._domain, **kwargs)
         else:  # "mesh"
             assert self._mesh_data is not None
             kwargs = dict(self._render_kwargs)
@@ -470,6 +515,8 @@ def create_cylinder_viewer_3d(
         "show_ghosts",
         "show_box",
         "show_centerlines",
+        "show_voids",
+        "voids",
         "title",
     }
     for k, v in kwargs.items():
@@ -485,6 +532,48 @@ def create_cylinder_viewer_3d(
     viewer = InteractiveViewer3D(
         mode="cylinders",
         cylinders=cylinders,
+        domain=domain,
+        render_kwargs=render_opts,
+        **viewer_opts,
+    )
+    if show:
+        viewer.show(block=block)
+    return viewer
+
+
+def create_void_viewer_3d(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    *,
+    show: bool = False,
+    block: bool = True,
+    **kwargs: Any,
+) -> InteractiveViewer3D:
+    """Create an ``InteractiveViewer3D`` for 3D closed-NURBS voids."""
+    viewer_opts: Dict[str, Any] = {"alpha": 0.78}
+    render_opts: Dict[str, Any] = {}
+    viewer_keys = {
+        "figsize",
+        "elev",
+        "azim",
+        "alpha",
+        "show_ghosts",
+        "show_box",
+        "title",
+    }
+    for k, v in kwargs.items():
+        if k == "show_periodic_ghosts":
+            viewer_opts["show_ghosts"] = v
+        elif k == "show_domain_box":
+            viewer_opts["show_box"] = v
+        elif k in viewer_keys:
+            viewer_opts[k] = v
+        else:
+            render_opts[k] = v
+
+    viewer = InteractiveViewer3D(
+        mode="voids",
+        voids=voids,
         domain=domain,
         render_kwargs=render_opts,
         **viewer_opts,
@@ -512,6 +601,8 @@ def create_nurbs_viewer_3d(
         "alpha",
         "show_ghosts",
         "show_box",
+        "show_voids",
+        "voids",
         "title",
     }
     for k, v in kwargs.items():
@@ -527,6 +618,48 @@ def create_nurbs_viewer_3d(
     viewer = InteractiveViewer3D(
         mode="nurbs",
         particles=particles,
+        domain=domain,
+        render_kwargs=render_opts,
+        **viewer_opts,
+    )
+    if show:
+        viewer.show(block=block)
+    return viewer
+
+
+def create_void_viewer_3d(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    *,
+    show: bool = False,
+    block: bool = True,
+    **kwargs: Any,
+) -> InteractiveViewer3D:
+    """Create an ``InteractiveViewer3D`` for 3D closed-NURBS voids."""
+    viewer_opts: Dict[str, Any] = {"alpha": 0.78}
+    render_opts: Dict[str, Any] = {}
+    viewer_keys = {
+        "figsize",
+        "elev",
+        "azim",
+        "alpha",
+        "show_ghosts",
+        "show_box",
+        "title",
+    }
+    for k, v in kwargs.items():
+        if k == "show_periodic_ghosts":
+            viewer_opts["show_ghosts"] = v
+        elif k == "show_domain_box":
+            viewer_opts["show_box"] = v
+        elif k in viewer_keys:
+            viewer_opts[k] = v
+        else:
+            render_opts[k] = v
+
+    viewer = InteractiveViewer3D(
+        mode="voids",
+        voids=voids,
         domain=domain,
         render_kwargs=render_opts,
         **viewer_opts,
@@ -572,6 +705,48 @@ def create_mesh_viewer_3d(
     viewer = InteractiveViewer3D(
         mode="mesh",
         mesh=mesh,
+        render_kwargs=render_opts,
+        **viewer_opts,
+    )
+    if show:
+        viewer.show(block=block)
+    return viewer
+
+
+def create_void_viewer_3d(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    *,
+    show: bool = False,
+    block: bool = True,
+    **kwargs: Any,
+) -> InteractiveViewer3D:
+    """Create an ``InteractiveViewer3D`` for 3D closed-NURBS voids."""
+    viewer_opts: Dict[str, Any] = {"alpha": 0.78}
+    render_opts: Dict[str, Any] = {}
+    viewer_keys = {
+        "figsize",
+        "elev",
+        "azim",
+        "alpha",
+        "show_ghosts",
+        "show_box",
+        "title",
+    }
+    for k, v in kwargs.items():
+        if k == "show_periodic_ghosts":
+            viewer_opts["show_ghosts"] = v
+        elif k == "show_domain_box":
+            viewer_opts["show_box"] = v
+        elif k in viewer_keys:
+            viewer_opts[k] = v
+        else:
+            render_opts[k] = v
+
+    viewer = InteractiveViewer3D(
+        mode="voids",
+        voids=voids,
+        domain=domain,
         render_kwargs=render_opts,
         **viewer_opts,
     )

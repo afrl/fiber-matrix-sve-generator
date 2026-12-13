@@ -40,6 +40,7 @@ from fiber_matrix.visualization.plotting_3d import (
     _remove_managed_colorbar,
     draw_cylinders_3d,
     draw_nurbs_particles_3d,
+    draw_voids_3d,
 )
 
 
@@ -533,6 +534,136 @@ def animate_cylinder_packing_3d(
     return result, gif_path
 
 
+class VoidPackingRecorder3D(NURBSPackingRecorder3D):
+    """Snapshot recorder and GIF exporter for 3D closed-NURBS void relaxation."""
+
+    def save_gif(
+        self,
+        output_path: Union[str, Path],
+        *,
+        max_frames: int = 30,
+        duration_ms: int = 160,
+        hold_final_frames: int = 5,
+        figsize: Tuple[float, float] = (6.4, 5.4),
+        dpi: int = 120,
+        orbit_deg: float = 25.0,
+        elev: float = 24.0,
+        azim: float = -52.0,
+        show_periodic_ghosts: bool = True,
+        color_by: str = "index",
+        num_u: int = 12,
+        num_v: int = 18,
+        alpha: float = 0.78,
+    ) -> Path:
+        """Render captured void snapshots and export a multi-frame GIF."""
+        _check_matplotlib()
+        if isinstance(max_frames, bool) or max_frames < 2:
+            raise ValueError(f"max_frames must be >= 2, got {max_frames!r}.")
+        if len(self.snapshots) == 0:
+            raise ValueError(
+                "No snapshots captured. Call capture_initial() or run solve() with callback first."
+            )
+
+        selected = _select_snapshots(self.snapshots, int(max_frames))
+        if len(selected) == 1:
+            n_orbit = max(4, min(6, int(max_frames)))
+            eff_orbit = float(orbit_deg) if abs(float(orbit_deg)) > 1e-3 else 18.0
+            frame_specs = [
+                (selected[0], float(azim) + eff_orbit * (k / max(1, n_orbit - 1)))
+                for k in range(n_orbit)
+            ]
+        else:
+            n_sel = len(selected)
+            frame_specs = [
+                (snap, float(azim) + float(orbit_deg) * (k / max(1, n_sel - 1)))
+                for k, snap in enumerate(selected)
+            ]
+
+        clones = [_clone_nurbs_particle_lightweight(p) for p in self._particles]
+        frames: List[Image.Image] = []
+        fig = plt.figure(figsize=figsize, dpi=int(dpi), facecolor="white")
+        base_rect = (0.04, 0.05, 0.86, 0.84)
+        ax = fig.add_axes(base_rect, projection="3d")
+
+        try:
+            for snap, frame_azim in frame_specs:
+                for clone, pos, quat in zip(clones, snap.positions, snap.quaternions):
+                    clone.position = pos.copy()
+                    clone.quaternion = quat.copy()
+
+                _remove_managed_colorbar(ax)
+                ax.set_position(base_rect, which="both")
+
+                hud_title = (
+                    "Iter 0 | Initial Void Placement"
+                    if snap.iteration == 0
+                    else (
+                        f"Iter {snap.iteration} | "
+                        f"Max Pen: {snap.max_penetration:.2e} | "
+                        f"Wall Viol: {snap.max_boundary_violation:.2e}"
+                    )
+                )
+
+                draw_voids_3d(
+                    clones,
+                    self.domain,
+                    fig=fig,
+                    ax=ax,
+                    show_periodic_ghosts=show_periodic_ghosts,
+                    color_by=color_by,
+                    num_u=num_u,
+                    num_v=num_v,
+                    elev=elev,
+                    azim=frame_azim,
+                    title=hud_title,
+                    show_colorbar=True,
+                    alpha=alpha,
+                )
+                frames.append(_capture_figure_rgb(fig))
+        finally:
+            plt.close(fig)
+
+        return _write_gif_frames(
+            frames,
+            output_path,
+            duration_ms=duration_ms,
+            hold_final_frames=hold_final_frames,
+        )
+
+
+def animate_void_packing_3d(
+    rve: Any,
+    output_path: Union[str, Path],
+    *,
+    solve_kwargs: Optional[Dict[str, Any]] = None,
+    **gif_kwargs: Any,
+) -> Tuple[Any, Path]:
+    """Solve a 3D void RVE while recording and exporting a relaxation GIF."""
+    if rve.domain is None or len(rve.voids) == 0:
+        raise ValueError(
+            "Call initialize_box_rve() on VoidPackingRVE3D before animate_void_packing_3d()."
+        )
+
+    gif_opts = dict(gif_kwargs)
+    sample_every = int(gif_opts.pop("sample_every", 1))
+
+    recorder = VoidPackingRecorder3D(
+        rve.voids, rve.domain, sample_every=sample_every
+    )
+    recorder.capture_initial()
+
+    merged_solve_kwargs = dict(solve_kwargs) if solve_kwargs is not None else {}
+    user_cb = merged_solve_kwargs.get("iteration_callback")
+    merged_solve_kwargs["iteration_callback"] = _compose_callbacks(
+        recorder.callback, user_cb
+    )
+
+    result = rve.solve(**merged_solve_kwargs)
+    recorder.finalize()
+    gif_path = recorder.save_gif(output_path, **gif_opts)
+    return result, gif_path
+
+
 def animate_nurbs_packing_3d(
     rve: RigidNURBSPackingRVE3D,
     output_path: Union[str, Path],
@@ -551,6 +682,136 @@ def animate_nurbs_packing_3d(
 
     recorder = NURBSPackingRecorder3D(
         rve.particles, rve.domain, sample_every=sample_every
+    )
+    recorder.capture_initial()
+
+    merged_solve_kwargs = dict(solve_kwargs) if solve_kwargs is not None else {}
+    user_cb = merged_solve_kwargs.get("iteration_callback")
+    merged_solve_kwargs["iteration_callback"] = _compose_callbacks(
+        recorder.callback, user_cb
+    )
+
+    result = rve.solve(**merged_solve_kwargs)
+    recorder.finalize()
+    gif_path = recorder.save_gif(output_path, **gif_opts)
+    return result, gif_path
+
+
+class VoidPackingRecorder3D(NURBSPackingRecorder3D):
+    """Snapshot recorder and GIF exporter for 3D closed-NURBS void relaxation."""
+
+    def save_gif(
+        self,
+        output_path: Union[str, Path],
+        *,
+        max_frames: int = 30,
+        duration_ms: int = 160,
+        hold_final_frames: int = 5,
+        figsize: Tuple[float, float] = (6.4, 5.4),
+        dpi: int = 120,
+        orbit_deg: float = 25.0,
+        elev: float = 24.0,
+        azim: float = -52.0,
+        show_periodic_ghosts: bool = True,
+        color_by: str = "index",
+        num_u: int = 12,
+        num_v: int = 18,
+        alpha: float = 0.78,
+    ) -> Path:
+        """Render captured void snapshots and export a multi-frame GIF."""
+        _check_matplotlib()
+        if isinstance(max_frames, bool) or max_frames < 2:
+            raise ValueError(f"max_frames must be >= 2, got {max_frames!r}.")
+        if len(self.snapshots) == 0:
+            raise ValueError(
+                "No snapshots captured. Call capture_initial() or run solve() with callback first."
+            )
+
+        selected = _select_snapshots(self.snapshots, int(max_frames))
+        if len(selected) == 1:
+            n_orbit = max(4, min(6, int(max_frames)))
+            eff_orbit = float(orbit_deg) if abs(float(orbit_deg)) > 1e-3 else 18.0
+            frame_specs = [
+                (selected[0], float(azim) + eff_orbit * (k / max(1, n_orbit - 1)))
+                for k in range(n_orbit)
+            ]
+        else:
+            n_sel = len(selected)
+            frame_specs = [
+                (snap, float(azim) + float(orbit_deg) * (k / max(1, n_sel - 1)))
+                for k, snap in enumerate(selected)
+            ]
+
+        clones = [_clone_nurbs_particle_lightweight(p) for p in self._particles]
+        frames: List[Image.Image] = []
+        fig = plt.figure(figsize=figsize, dpi=int(dpi), facecolor="white")
+        base_rect = (0.04, 0.05, 0.86, 0.84)
+        ax = fig.add_axes(base_rect, projection="3d")
+
+        try:
+            for snap, frame_azim in frame_specs:
+                for clone, pos, quat in zip(clones, snap.positions, snap.quaternions):
+                    clone.position = pos.copy()
+                    clone.quaternion = quat.copy()
+
+                _remove_managed_colorbar(ax)
+                ax.set_position(base_rect, which="both")
+
+                hud_title = (
+                    "Iter 0 | Initial Void Placement"
+                    if snap.iteration == 0
+                    else (
+                        f"Iter {snap.iteration} | "
+                        f"Max Pen: {snap.max_penetration:.2e} | "
+                        f"Wall Viol: {snap.max_boundary_violation:.2e}"
+                    )
+                )
+
+                draw_voids_3d(
+                    clones,
+                    self.domain,
+                    fig=fig,
+                    ax=ax,
+                    show_periodic_ghosts=show_periodic_ghosts,
+                    color_by=color_by,
+                    num_u=num_u,
+                    num_v=num_v,
+                    elev=elev,
+                    azim=frame_azim,
+                    title=hud_title,
+                    show_colorbar=True,
+                    alpha=alpha,
+                )
+                frames.append(_capture_figure_rgb(fig))
+        finally:
+            plt.close(fig)
+
+        return _write_gif_frames(
+            frames,
+            output_path,
+            duration_ms=duration_ms,
+            hold_final_frames=hold_final_frames,
+        )
+
+
+def animate_void_packing_3d(
+    rve: Any,
+    output_path: Union[str, Path],
+    *,
+    solve_kwargs: Optional[Dict[str, Any]] = None,
+    **gif_kwargs: Any,
+) -> Tuple[Any, Path]:
+    """Solve a 3D void RVE while recording and exporting a relaxation GIF."""
+    if rve.domain is None or len(rve.voids) == 0:
+        raise ValueError(
+            "Call initialize_box_rve() on VoidPackingRVE3D before animate_void_packing_3d()."
+        )
+
+    gif_opts = dict(gif_kwargs)
+    sample_every = int(gif_opts.pop("sample_every", 1))
+
+    recorder = VoidPackingRecorder3D(
+        rve.voids, rve.domain, sample_every=sample_every
     )
     recorder.capture_initial()
 

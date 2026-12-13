@@ -23,3 +23,6 @@
 
 ## 3D Rigid NURBS Particles
 ::: fiber_matrix.models.rigid_particle_3d
+
+## 3D Closed-NURBS Voids & Prism Lattice
+::: fiber_matrix.models.void_3d

@@ -499,7 +499,10 @@ class EulerBernoulliBeam1D:
         return max(rel_res, bc_err)
 
 
-def _build_orthonormal_frame(direction: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _build_orthonormal_frame(
+    direction: Sequence[float],
+    principal_e1: Optional[Sequence[float]] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Construct deterministic right-handed orthonormal frame ``(e1, e2, t)``."""
     t_raw = np.asarray(direction, dtype=np.float64)
     if t_raw.shape != (3,) or not np.all(np.isfinite(t_raw)):
@@ -509,16 +512,77 @@ def _build_orthonormal_frame(direction: Sequence[float]) -> Tuple[np.ndarray, np
         raise ValueError("direction must have non-zero length.")
     t = t_raw / norm
 
-    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(t[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    e1 = ref - float(np.dot(ref, t)) * t
-    e1 /= float(np.linalg.norm(e1))
+    if principal_e1 is not None:
+        p1_raw = np.asarray(principal_e1, dtype=np.float64)
+        if p1_raw.shape != (3,) or not np.all(np.isfinite(p1_raw)):
+            raise ValueError("principal_e1 must be a finite 3D vector of shape (3,).")
+        p1_norm = float(np.linalg.norm(p1_raw))
+        if p1_norm <= 0.0:
+            raise ValueError("principal_e1 must have non-zero length.")
+        e1_proj = p1_raw - float(np.dot(p1_raw, t)) * t
+        proj_norm = float(np.linalg.norm(e1_proj))
+        if proj_norm <= 1e-12 * p1_norm:
+            raise ValueError("principal_e1 cannot be collinear with beam direction.")
+        e1 = e1_proj / proj_norm
+    else:
+        ref = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(t[0]) < 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        e1 = ref - float(np.dot(ref, t)) * t
+        e1 /= float(np.linalg.norm(e1))
+
     e2 = np.cross(t, e1)
     e2 /= float(np.linalg.norm(e2))
     return e1, e2, t
 
 
+def _resolve_axis_stiffness(
+    *,
+    youngs_modulus: float,
+    iso_I: float,
+    I_val: Optional[float],
+    EI_val: Optional[float],
+    axis_label: str,
+) -> Tuple[float, float]:
+    """Resolve ``(I, EI)`` for one principal bending axis with validation."""
+    if I_val is not None:
+        i_f = float(I_val)
+        if not math.isfinite(i_f) or i_f <= 0.0:
+            raise ValueError(f"I{axis_label} must be finite and > 0, got {I_val!r}.")
+    else:
+        i_f = None
+
+    if EI_val is not None:
+        ei_f = float(EI_val)
+        if not math.isfinite(ei_f) or ei_f <= 0.0:
+            raise ValueError(f"EI{axis_label} must be finite and > 0, got {EI_val!r}.")
+    else:
+        ei_f = None
+
+    if i_f is not None and ei_f is not None:
+        if not math.isclose(ei_f, youngs_modulus * i_f, rel_tol=1e-9, abs_tol=1e-15):
+            raise ValueError(
+                f"Conflicting I{axis_label}={i_f} and EI{axis_label}={ei_f} for E={youngs_modulus}."
+            )
+        return i_f, ei_f
+    if ei_f is not None:
+        return ei_f / youngs_modulus, ei_f
+    if i_f is not None:
+        return i_f, youngs_modulus * i_f
+    return iso_I, youngs_modulus * iso_I
+
+
 class EulerBernoulliBeam3D:
-    """3D Euler-Bernoulli beam with circular cross-section and dual-axis bending."""
+    """3D Euler-Bernoulli beam with isotropic or anisotropic dual-axis bending.
+
+    Axis convention:
+    - ``EI1`` governs transverse bending displacement ``v(s)`` along ``e1``
+      (resisted by :math:`I_1 = \\int x_1^2\\,dA`).
+    - ``EI2`` governs transverse bending displacement ``w(s)`` along ``e2``
+      (resisted by :math:`I_2 = \\int x_2^2\\,dA`).
+    """
 
     def __init__(
         self,
@@ -529,6 +593,12 @@ class EulerBernoulliBeam3D:
         num_elements: int = 10,
         end_condition: BeamEndCondition = BeamEndCondition.SIMPLY_SUPPORTED,
         foundation_stiffness: float = 0.0,
+        *,
+        I1: Optional[float] = None,
+        I2: Optional[float] = None,
+        EI1: Optional[float] = None,
+        EI2: Optional[float] = None,
+        principal_e1: Optional[Sequence[float]] = None,
     ) -> None:
         radius_val = float(radius)
         if not math.isfinite(radius_val) or radius_val <= 0.0:
@@ -540,62 +610,96 @@ class EulerBernoulliBeam3D:
         self.length: float = float(length)
         self.radius: float = radius_val
         self.youngs_modulus: float = e_val
-        self.moment_of_inertia: float = math.pi * (radius_val**4) / 4.0
-        self.EI: float = e_val * self.moment_of_inertia
 
-        self.e1, self.e2, self.t = _build_orthonormal_frame(direction)
+        iso_I = math.pi * (radius_val**4) / 4.0
+        i1, ei1 = _resolve_axis_stiffness(
+            youngs_modulus=e_val, iso_I=iso_I, I_val=I1, EI_val=EI1, axis_label="1"
+        )
+        i2, ei2 = _resolve_axis_stiffness(
+            youngs_modulus=e_val, iso_I=iso_I, I_val=I2, EI_val=EI2, axis_label="2"
+        )
 
-        # Circular cross-section has identical EI in both transverse planes;
-        # share one pre-factored 1D solver for both planes.
-        self.beam_1d: EulerBernoulliBeam1D = EulerBernoulliBeam1D(
+        self.I1: float = i1
+        self.I2: float = i2
+        self.EI1: float = ei1
+        self.EI2: float = ei2
+        if I1 is None and I2 is None and EI1 is None and EI2 is None:
+            self.moment_of_inertia: float = iso_I
+            self.EI: float = e_val * iso_I
+        else:
+            self.moment_of_inertia = 0.5 * (i1 + i2)
+            self.EI = 0.5 * (ei1 + ei2)
+
+        self.e1, self.e2, self.t = _build_orthonormal_frame(direction, principal_e1=principal_e1)
+
+        # Share one pre-factored 1D solver when isotropic; use independent solvers when EI1 != EI2.
+        self.beam_1: EulerBernoulliBeam1D = EulerBernoulliBeam1D(
             length=self.length,
-            EI=self.EI,
+            EI=self.EI1,
             num_elements=num_elements,
             end_condition=end_condition,
             foundation_stiffness=foundation_stiffness,
         )
-        self.beam_1: EulerBernoulliBeam1D = self.beam_1d
-        self.beam_2: EulerBernoulliBeam1D = self.beam_1d
+        if self.EI1 == self.EI2:
+            self.beam_2: EulerBernoulliBeam1D = self.beam_1
+        else:
+            self.beam_2 = EulerBernoulliBeam1D(
+                length=self.length,
+                EI=self.EI2,
+                num_elements=num_elements,
+                end_condition=end_condition,
+                foundation_stiffness=foundation_stiffness,
+            )
+        self.beam_1d: EulerBernoulliBeam1D = self.beam_1
+
+    @property
+    def is_anisotropic(self) -> bool:
+        """Whether the two principal bending rigidities differ."""
+        return not math.isclose(self.EI1, self.EI2, rel_tol=1e-12, abs_tol=0.0)
 
     @property
     def num_elements(self) -> int:
-        return self.beam_1d.num_elements
+        return self.beam_1.num_elements
 
     @property
     def num_nodes(self) -> int:
-        return self.beam_1d.num_nodes
+        return self.beam_1.num_nodes
 
     @property
     def num_dofs(self) -> int:
-        return self.beam_1d.num_dofs
+        return self.beam_1.num_dofs
 
     @property
     def end_condition(self) -> BeamEndCondition:
-        return self.beam_1d.end_condition
+        return self.beam_1.end_condition
 
     @property
     def foundation_stiffness(self) -> float:
-        return self.beam_1d.foundation_stiffness
+        return self.beam_1.foundation_stiffness
 
     @property
     def max_compliance(self) -> float:
-        return self.beam_1d.max_compliance
+        return max(self.beam_1.max_compliance, self.beam_2.max_compliance)
 
     def local_compliance(self, s: float) -> float:
-        """Return transverse local compliance at arc-length ``s``."""
-        return self.beam_1d.local_compliance(s)
+        """Return max transverse local compliance across both axes at arc-length ``s``."""
+        return max(self.beam_1.local_compliance(s), self.beam_2.local_compliance(s))
+
+    def local_compliance_axes(self, s: float) -> Tuple[float, float]:
+        """Return ``(c1, c2)`` transverse local compliances along ``(e1, e2)`` at ``s``."""
+        return (self.beam_1.local_compliance(s), self.beam_2.local_compliance(s))
 
     def peak_compliance(self, s: float) -> float:
         """Return peak beam-wide transverse deflection per unit point load at ``s``."""
-        return self.beam_1d.peak_compliance(s)
+        return max(self.beam_1.peak_compliance(s), self.beam_2.peak_compliance(s))
 
     def solve_from_nodal_loads(
         self, f1: np.ndarray, f2: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Solve transverse nodal DOFs ``(u1, u2)`` from projected nodal load vectors."""
         return (
-            self.beam_1d.solve_from_nodal_loads(f1),
-            self.beam_1d.solve_from_nodal_loads(f2),
+            self.beam_1.solve_from_nodal_loads(f1),
+            self.beam_2.solve_from_nodal_loads(f2),
         )
 
     def solve(
@@ -614,17 +718,17 @@ class EulerBernoulliBeam3D:
             q1 = float(np.dot(q_vec, self.e1))
             q2 = float(np.dot(q_vec, self.e2))
             if q1 != 0.0:
-                f1 += self.beam_1d.assemble_distributed_load(q1)
+                f1 += self.beam_1.assemble_distributed_load(q1)
             if q2 != 0.0:
-                f2 += self.beam_1d.assemble_distributed_load(q2)
+                f2 += self.beam_2.assemble_distributed_load(q2)
 
         for load in point_loads:
             p1 = float(np.dot(load.force_vec, self.e1))
             p2 = float(np.dot(load.force_vec, self.e2))
             if p1 != 0.0:
-                self.beam_1d.add_point_load_inplace(f1, load.s, p1)
+                self.beam_1.add_point_load_inplace(f1, load.s, p1)
             if p2 != 0.0:
-                self.beam_1d.add_point_load_inplace(f2, load.s, p2)
+                self.beam_2.add_point_load_inplace(f2, load.s, p2)
 
         return self.solve_from_nodal_loads(f1, f2)
 
@@ -635,8 +739,8 @@ class EulerBernoulliBeam3D:
         s: Union[float, np.ndarray, Sequence[float]],
     ) -> np.ndarray:
         """Evaluate 3D transverse displacement ``v(s)*e1 + w(s)*e2`` of shape ``(M, 3)``."""
-        v = self.beam_1d.evaluate_deflection(u1, s)
-        w = self.beam_1d.evaluate_deflection(u2, s)
+        v = self.beam_1.evaluate_deflection(u1, s)
+        w = self.beam_2.evaluate_deflection(u2, s)
         return v[:, np.newaxis] * self.e1[np.newaxis, :] + w[:, np.newaxis] * self.e2[np.newaxis, :]
 
     def evaluate_tangent(
@@ -646,8 +750,8 @@ class EulerBernoulliBeam3D:
         s: Union[float, np.ndarray, Sequence[float]],
     ) -> np.ndarray:
         """Evaluate unit deformed centerline tangent ``(t + v' e1 + w' e2) / ||...||``."""
-        dv = self.beam_1d.evaluate_slope(u1, s)
-        dw = self.beam_1d.evaluate_slope(u2, s)
+        dv = self.beam_1.evaluate_slope(u1, s)
+        dw = self.beam_2.evaluate_slope(u2, s)
         raw = (
             self.t[np.newaxis, :]
             + dv[:, np.newaxis] * self.e1[np.newaxis, :]
@@ -663,13 +767,13 @@ class EulerBernoulliBeam3D:
         s: Union[float, np.ndarray, Sequence[float]],
     ) -> np.ndarray:
         """Evaluate total centerline bending curvature ``sqrt(v''(s)^2 + w''(s)^2)``."""
-        ddv = self.beam_1d.evaluate_curvature(u1, s)
-        ddw = self.beam_1d.evaluate_curvature(u2, s)
+        ddv = self.beam_1.evaluate_curvature(u1, s)
+        ddw = self.beam_2.evaluate_curvature(u2, s)
         return np.hypot(ddv, ddw)
 
     def bending_energy(self, u1: np.ndarray, u2: np.ndarray) -> float:
         """Return total bending strain energy ``U_1 + U_2``."""
-        return self.beam_1d.bending_energy(u1) + self.beam_1d.bending_energy(u2)
+        return self.beam_1.bending_energy(u1) + self.beam_2.bending_energy(u2)
 
     def equilibrium_residual(
         self,
@@ -680,6 +784,6 @@ class EulerBernoulliBeam3D:
     ) -> float:
         """Return max reduced free-DOF relative equilibrium residual across both planes."""
         return max(
-            self.beam_1d.equilibrium_residual(u1, f1),
-            self.beam_1d.equilibrium_residual(u2, f2),
+            self.beam_1.equilibrium_residual(u1, f1),
+            self.beam_2.equilibrium_residual(u2, f2),
         )

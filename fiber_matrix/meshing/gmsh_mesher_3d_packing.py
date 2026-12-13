@@ -19,10 +19,10 @@ interface conformance, physical groups, and bidirectional 3D periodicity.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace as _dc_replace
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 from scipy.spatial import KDTree
@@ -35,10 +35,13 @@ except (ImportError, OSError) as exc:  # pragma: no cover - environment dependen
     gmsh = None
     _gmsh_import_error = exc
 
+from fiber_matrix.models.boundary import BoundaryType
 from fiber_matrix.models.boundary_3d import BoxDomain3D
+from fiber_matrix.models.coating import CoatingSpec, offset_closed_nurbs_shape
 from fiber_matrix.models.cylinder_3d import DeformableCylinder3D
 from fiber_matrix.models.nurbs import NURBSSurface
 from fiber_matrix.models.rigid_particle_3d import RigidNURBSParticle3D
+from fiber_matrix.models.void_3d import PrismDomain3D, RigidNURBSVoid3D
 
 
 _AXIS_NAMES: Tuple[str, str, str] = ("x", "y", "z")
@@ -75,6 +78,18 @@ class Mesh3DQualityReport:
     periodicity_checked: bool
     periodicity_passed: bool
     periodic_max_discrepancies: Dict[str, float]
+    void_volume: float = 0.0
+    void_volume_fraction: float = 0.0
+    effective_inclusion_vf: float = 0.0
+    effective_matrix_vf: float = 0.0
+    void_surface_face_count: int = 0
+    interphase_volume: float = 0.0
+    interphase_volume_fraction: float = 0.0
+    interphase_layer_volumes: Tuple[Tuple[str, float], ...] = ()
+    num_interphase_elements: int = 0
+    phase_volumes: Dict[str, float] = field(default_factory=dict)
+    cohesive_element_count: int = 0
+    cohesive_groups: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +108,17 @@ class Mesh3DResult:
     physical_groups: Tuple[Tuple[int, str], ...]
     periodic_axes_enforced: Tuple[bool, bool, bool]
     periodic_max_discrepancies: Dict[str, float]
+    void_volume: float = 0.0
+    void_volume_fraction: float = 0.0
+    effective_inclusion_vf: float = 0.0
+    effective_matrix_vf: float = 0.0
+    interphase_volume: float = 0.0
+    interphase_volume_fraction: float = 0.0
+    interphase_layer_volumes: Tuple[Tuple[str, float], ...] = ()
+    num_interphase_elements: int = 0
+    phase_volumes: Dict[str, float] = field(default_factory=dict)
+    cohesive_element_count: int = 0
+    cohesive_groups: Tuple[str, ...] = ()
 
 
 def _check_gmsh() -> None:
@@ -538,12 +564,17 @@ def _surface_material(
     matrix_vol_set: Set[int],
     inclusion_vol_set: Set[int],
     inclusion_group_name: str,
+    extra_vol_sets: Optional[Dict[str, Set[int]]] = None,
 ) -> Optional[str]:
     """Determine the material class of an exterior 2D surface via volume adjacency."""
     adj_vols, _ = gmsh.model.getAdjacencies(2, surface_tag)
     adj_set = {int(v) for v in adj_vols}
     if adj_set & inclusion_vol_set:
         return inclusion_group_name
+    if extra_vol_sets:
+        for gname, vset in extra_vol_sets.items():
+            if adj_set & vset:
+                return gname
     if adj_set & matrix_vol_set:
         return "Matrix"
     return None
@@ -594,13 +625,27 @@ class _BasePackingMesher3D:
         boundary_refinement_distance: Optional[float],
         inclusion_group_name: str,
         verbose: bool,
+        build_void_solids=None,
+        avg_void_radius: Optional[float] = None,
+        void_surface_group: bool = False,
+        void_mesh_size: Optional[float] = None,
+        prune_floating_islands: bool = True,
+        build_coating_layer_solids=None,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
     ) -> Mesh3DResult:
         _check_gmsh()
         _validate_domain(domain)
         inc_group = _validate_inclusion_group_name(inclusion_group_name)
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         msf = _validate_positive_finite(mesh_size_factor, "mesh_size_factor")
         inc_ms = _validate_positive_finite(inclusion_mesh_size, inclusion_mesh_size_name)
+        void_ms = _validate_positive_finite(void_mesh_size, "void_mesh_size")
         mat_ms = _validate_positive_finite(matrix_mesh_size, "matrix_mesh_size")
         bnd_ms = _validate_positive_finite(boundary_mesh_size, "boundary_mesh_size")
         iface_dist = _validate_positive_finite(
@@ -610,6 +655,7 @@ class _BasePackingMesher3D:
             boundary_refinement_distance, "boundary_refinement_distance"
         )
 
+        mesh_result: Optional[Mesh3DResult] = None
         gmsh.initialize()
         try:
             gmsh.option.setNumber("General.Terminal", 1 if verbose else 0)
@@ -630,69 +676,121 @@ class _BasePackingMesher3D:
                 float(dims_scaled[2]),
             )
 
-            # 2. Construct normalized inclusion solids (base + relevant periodic images)
+            # 2. Construct normalized inclusion, coating layer, and void solids
             inclusion_vols: List[Tuple[int, int]] = build_inclusion_solids(
                 domain, scale_factor
             )
+            raw_coating_layers: List[Tuple[str, List[Tuple[int, int]]]] = (
+                build_coating_layer_solids(domain, scale_factor)
+                if build_coating_layer_solids is not None
+                else []
+            )
+            void_vols: List[Tuple[int, int]] = (
+                build_void_solids(domain, scale_factor)
+                if build_void_solids is not None
+                else []
+            )
 
-            # 3. Boolean clipping, sliver filtering, and conformal fragmentation
-            discarded_sliver_count = 0
-            if inclusion_vols:
-                clipped, _ = gmsh.model.occ.intersect(
-                    inclusion_vols,
-                    [(3, box_tag)],
-                    removeObject=True,
-                    removeTool=False,
+            # 3. Boolean clipping, sliver filtering, unified General Fuse fragmentation, & void removal
+            sliver_tol = 1e-12 * scaled_box_vol
+            clipped_inc_3d, sliver_inc = self._clip_solids_to_domain(
+                inclusion_vols, [(3, box_tag)], sliver_tol
+            )
+            clipped_layers: List[Tuple[str, List[Tuple[int, int]]]] = []
+            sliver_coat = 0
+            for layer_name, layer_vols in raw_coating_layers:
+                c_layer, s_cnt = self._clip_solids_to_domain(
+                    layer_vols, [(3, box_tag)], sliver_tol
                 )
-                clipped_3d: List[Tuple[int, int]] = []
-                stray_non3d: List[Tuple[int, int]] = []
-                sliver_tol = 1e-12 * scaled_box_vol
-                for dt in clipped:
-                    if dt[0] != 3:
-                        stray_non3d.append(dt)
-                        continue
-                    vol_mass = abs(float(gmsh.model.occ.getMass(3, dt[1])))
-                    if vol_mass <= sliver_tol:
-                        gmsh.model.occ.remove([dt], recursive=True)
+                clipped_layers.append((layer_name, c_layer))
+                sliver_coat += s_cnt
+
+            clipped_void_3d, sliver_void = self._clip_solids_to_domain(
+                void_vols, [(3, box_tag)], sliver_tol
+            )
+            discarded_sliver_count = sliver_inc + sliver_coat + sliver_void
+
+            flat_clipped_layers = [dt for _, c_l in clipped_layers for dt in c_l]
+            all_tools = clipped_inc_3d + flat_clipped_layers + clipped_void_3d
+            has_voids_cut = len(clipped_void_3d) > 0
+            interphase_vol_groups: Dict[str, List[int]] = {}
+            if all_tools:
+                out_dt, out_map = gmsh.model.occ.fragment(
+                    [(3, box_tag)], all_tools
+                )
+                if not out_map:
+                    raise RuntimeError(
+                        "GMSH OCC fragment operation returned an empty entity map."
+                    )
+                cursor = 1
+                n_inc = len(clipped_inc_3d)
+                box_vol_tags = {dt[1] for dt in out_map[0] if dt[0] == 3}
+                raw_inc_tags = {
+                    dt[1]
+                    for mapped in out_map[cursor : cursor + n_inc]
+                    for dt in mapped
+                    if dt[0] == 3
+                }
+                cursor += n_inc
+
+                raw_layer_tag_sets: List[Tuple[str, Set[int]]] = []
+                for layer_name, c_layer in clipped_layers:
+                    n_l = len(c_layer)
+                    l_tags = {
+                        dt[1]
+                        for mapped in out_map[cursor : cursor + n_l]
+                        for dt in mapped
+                        if dt[0] == 3
+                    }
+                    cursor += n_l
+                    raw_layer_tag_sets.append((layer_name, l_tags))
+
+                void_vol_tags = {
+                    dt[1] for mapped in out_map[cursor:] for dt in mapped if dt[0] == 3
+                }
+
+                all_layer_union: Set[int] = set()
+                for _, l_tags in raw_layer_tag_sets:
+                    all_layer_union.update(l_tags)
+
+                # Filter any degenerate solid slivers created by near-tangent void/inclusion cuts
+                surviving_candidates = (box_vol_tags | raw_inc_tags | all_layer_union) - void_vol_tags
+                for vtag in list(surviving_candidates):
+                    if abs(float(gmsh.model.occ.getMass(3, vtag))) <= sliver_tol:
+                        void_vol_tags.add(vtag)
                         discarded_sliver_count += 1
-                    else:
-                        clipped_3d.append(dt)
 
-                if stray_non3d:
-                    gmsh.model.occ.remove(stray_non3d, recursive=True)
+                if void_vol_tags:
+                    gmsh.model.occ.remove(
+                        [(3, t) for t in sorted(void_vol_tags)], recursive=True
+                    )
 
-                if clipped_3d:
-                    out_dt, out_map = gmsh.model.occ.fragment(
-                        [(3, box_tag)], clipped_3d
-                    )
-                    if not out_map:
-                        raise RuntimeError(
-                            "GMSH OCC fragment operation returned an empty entity map."
-                        )
-                    inclusion_vol_tags = sorted(
-                        {dt[1] for mapped in out_map[1:] for dt in mapped if dt[0] == 3}
-                    )
-                    inc_set_tmp = set(inclusion_vol_tags)
-                    matrix_vol_tags = sorted(
-                        {dt[1] for dt in out_map[0] if dt[0] == 3} - inc_set_tmp
-                    )
-                else:
-                    out_dt = [(3, box_tag)]
-                    matrix_vol_tags = [box_tag]
-                    inclusion_vol_tags = []
+                inclusion_vol_tags = sorted(raw_inc_tags - void_vol_tags)
+                claimed_vols = set(inclusion_vol_tags) | set(void_vol_tags)
+                for layer_name, l_tags in raw_layer_tag_sets:
+                    excl_l = sorted(l_tags - claimed_vols)
+                    claimed_vols.update(excl_l)
+                    if excl_l:
+                        interphase_vol_groups.setdefault(layer_name, []).extend(excl_l)
+                for gname in list(interphase_vol_groups.keys()):
+                    interphase_vol_groups[gname] = sorted(set(interphase_vol_groups[gname]))
+
+                matrix_vol_tags = sorted(box_vol_tags - claimed_vols)
             else:
                 out_dt = [(3, box_tag)]
                 matrix_vol_tags = [box_tag]
                 inclusion_vol_tags = []
 
-            # 4. Synchronize exact normalized [0, 1]^3 geometry before meshing.
-            # Keeping OCC entities in normalized [0, 1]^3 avoids OpenCASCADE's
-            # BRepBuilderAPI_GTransform NURBS re-approximation during occ.dilate
-            # (which converts analytic planes into B-splines and degrades curved
-            # periodic pcurves) and guarantees exact scale invariance from micron
-            # to meter scales. Physical coordinates are restored to the generated
-            # mesh immediately after 3D meshing via mesh.affineTransform.
+            # 4. Synchronize exact normalized [0, 1]^3 geometry & clean orphans / floating islands
             gmsh.model.occ.synchronize()
+            if has_voids_cut:
+                matrix_vol_tags, inclusion_vol_tags = self._cleanup_after_void_cut(
+                    matrix_vol_tags=matrix_vol_tags,
+                    inclusion_vol_tags=inclusion_vol_tags,
+                    scaled_domain_vol=scaled_box_vol,
+                    prune_floating_islands=prune_floating_islands,
+                    extra_vol_groups=interphase_vol_groups if interphase_vol_groups else None,
+                )
 
             norm_extent = 1.0
             norm_domain = BoxDomain3D(
@@ -703,10 +801,18 @@ class _BasePackingMesher3D:
 
             matrix_vol_set = set(matrix_vol_tags)
             inclusion_vol_set = set(inclusion_vol_tags)
+            interphase_vol_sets = {
+                gname: set(vtags) for gname, vtags in interphase_vol_groups.items() if vtags
+            }
+            all_interphase_vol_set: Set[int] = set()
+            for vset in interphase_vol_sets.values():
+                all_interphase_vol_set.update(vset)
+
             all_surface_infos = self._collect_all_surface_infos(
                 matrix_vol_set=matrix_vol_set,
                 inclusion_vol_set=inclusion_vol_set,
                 inclusion_group_name=inc_group,
+                extra_vol_sets=interphase_vol_sets if interphase_vol_sets else None,
             )
 
             # 5. Periodic surface detection, 4-criteria pairing, setPeriodic BEFORE meshing
@@ -718,13 +824,34 @@ class _BasePackingMesher3D:
                 discarded_sliver_count=discarded_sliver_count,
             )
 
-            # 6. Physical groups
+            # 6. Physical groups (including optional Interphase & VoidSurface)
             interface_surfaces = self._collect_interface_surfaces(
-                matrix_vol_set, inclusion_vol_set
+                matrix_vol_set,
+                inclusion_vol_set,
+                extra_vol_sets=interphase_vol_sets if interphase_vol_sets else None,
             )
             exterior_surfaces = self._collect_exterior_surfaces(
                 norm_domain, norm_extent, all_surface_infos
             )
+            void_surfaces = self._collect_void_surfaces(
+                matrix_vol_set,
+                inclusion_vol_set | all_interphase_vol_set,
+                set(exterior_surfaces),
+            )
+            coating_surfaces: List[int] = []
+            if all_interphase_vol_set:
+                coating_surfaces = sorted(
+                    {
+                        abs(int(t))
+                        for d, t in gmsh.model.getBoundary(
+                            [(3, v) for v in sorted(all_interphase_vol_set)],
+                            combined=False,
+                            oriented=False,
+                            recursive=False,
+                        )
+                        if d == 2
+                    }
+                )
             self._create_physical_groups(
                 domain=norm_domain,
                 extent=norm_extent,
@@ -733,29 +860,52 @@ class _BasePackingMesher3D:
                 inclusion_vol_tags=inclusion_vol_tags,
                 inclusion_group_name=inc_group,
                 interface_surfaces=interface_surfaces,
+                void_surfaces=void_surfaces,
                 surface_groups=surface_groups,
                 composite_surface_groups=composite_surface_groups,
                 anchor_node_groups=anchor_node_groups,
                 interface_group=interface_group,
+                void_surface_group=void_surface_group,
+                interphase_vol_groups=interphase_vol_groups if interphase_vol_groups else None,
             )
 
             # 7. Mesh sizing (scaled uniformly by scale_factor into [0, 1]^3)
             def _s(val: Optional[float]) -> Optional[float]:
                 return None if val is None else val * scale_factor
 
+            eff_feature_radius = avg_inclusion_radius
+            if eff_feature_radius is None:
+                eff_feature_radius = avg_void_radius
+            elif avg_void_radius is not None:
+                eff_feature_radius = min(eff_feature_radius, avg_void_radius)
+
+            coat_ms_scaled: Optional[float] = None
+            coat_min_t_scaled: Optional[float] = None
+            coat_tot_t_scaled: Optional[float] = None
+            if coating is not None and coating_surfaces:
+                coat_min_t_scaled = coating.min_layer_thickness * scale_factor
+                coat_tot_t_scaled = coating.total_thickness * scale_factor
+                coat_ms_scaled = coat_min_t_scaled / float(max(coating.radial_elements, 1))
+
             self._configure_mesh_sizing(
                 extent=norm_extent,
-                avg_inclusion_radius=_s(avg_inclusion_radius),
-                has_inclusions=bool(inclusion_vol_tags),
+                avg_inclusion_radius=_s(eff_feature_radius),
+                has_inclusions=bool(inclusion_vol_tags or all_interphase_vol_set or void_surfaces),
                 uniform_mesh=uniform_mesh,
                 mesh_size_factor=_s(msf),
                 inclusion_mesh_size=_s(inc_ms),
+                void_mesh_size=_s(void_ms),
                 matrix_mesh_size=_s(mat_ms),
                 boundary_mesh_size=_s(bnd_ms),
                 interface_refinement_distance=_s(iface_dist),
                 boundary_refinement_distance=_s(bnd_dist),
                 interface_surfaces=interface_surfaces,
+                void_surfaces=void_surfaces,
                 exterior_surfaces=exterior_surfaces,
+                coating_surfaces=coating_surfaces if coating_surfaces else None,
+                coating_mesh_size=coat_ms_scaled,
+                coating_min_thickness=coat_min_t_scaled,
+                coating_total_thickness=coat_tot_t_scaled,
             )
 
             # 8. Generate 3D tetrahedral mesh with bidirectional periodic 1D/2D sync
@@ -800,6 +950,8 @@ class _BasePackingMesher3D:
             stats = self._collect_mesh_statistics(
                 matrix_vol_tags=matrix_vol_tags,
                 inclusion_vol_tags=inclusion_vol_tags,
+                interphase_vol_groups=interphase_vol_groups if interphase_vol_groups else None,
+                inclusion_group_name=inc_group,
             )
             physical_groups = tuple(
                 (int(dim), gmsh.model.getPhysicalName(dim, tag))
@@ -818,23 +970,219 @@ class _BasePackingMesher3D:
                 _rescale_msh_periodic_section(Path(msh_path), inv_scale)
             gmsh.write(vtk_path)
 
-            return Mesh3DResult(
+            dom_vol = float(domain.volume)
+            tot_vol = float(stats["total_volume"])
+            mat_vol = float(stats["matrix_volume"])
+            inc_vol = float(stats["inclusion_volume"])
+            inter_vol = float(stats["interphase_volume"])
+            void_vol = max(0.0, dom_vol - tot_vol) if has_voids_cut else 0.0
+            void_vf = void_vol / dom_vol if dom_vol > 0.0 else 0.0
+            eff_inc_vf = inc_vol / dom_vol if dom_vol > 0.0 else 0.0
+            eff_mat_vf = mat_vol / dom_vol if dom_vol > 0.0 else 0.0
+            inter_vf = inter_vol / dom_vol if dom_vol > 0.0 else 0.0
+
+            mesh_result = Mesh3DResult(
                 msh_path=msh_path,
                 vtk_path=vtk_path,
                 inclusion_group_name=inc_group,
-                num_nodes=stats["num_nodes"],
-                num_elements=stats["num_elements"],
-                matrix_volume=stats["matrix_volume"],
-                inclusion_volume=stats["inclusion_volume"],
-                total_volume=stats["total_volume"],
-                mesh_volume_fraction=stats["mesh_volume_fraction"],
+                num_nodes=int(stats["num_nodes"]),
+                num_elements=int(stats["num_elements"]),
+                matrix_volume=mat_vol,
+                inclusion_volume=inc_vol,
+                total_volume=tot_vol,
+                mesh_volume_fraction=float(stats["mesh_volume_fraction"]),
                 physical_groups=physical_groups,
                 periodic_axes_enforced=periodic_axes_enforced,
                 periodic_max_discrepancies=periodic_max_discrepancies,
+                void_volume=void_vol,
+                void_volume_fraction=void_vf,
+                effective_inclusion_vf=eff_inc_vf,
+                effective_matrix_vf=eff_mat_vf,
+                interphase_volume=inter_vol,
+                interphase_volume_fraction=inter_vf,
+                interphase_layer_volumes=tuple(stats["interphase_layer_volumes"]),
+                num_interphase_elements=int(stats["num_interphase_elements"]),
+                phase_volumes=dict(stats["phase_volumes"]),
             )
         finally:
             if gmsh.isInitialized():
                 gmsh.finalize()
+
+        assert mesh_result is not None
+        if cohesive_interfaces:
+            from fiber_matrix.meshing.cohesive import insert_cohesive_elements
+
+            coh_res = insert_cohesive_elements(
+                mesh_result.msh_path,
+                cohesive_interfaces,
+                output_msh_path=mesh_result.msh_path,
+                output_vtk_path=mesh_result.vtk_path,
+                cohesive_group_names=cohesive_group_names,
+                domain=domain,
+            )
+            updated_pgs = list(mesh_result.physical_groups)
+            for cg in coh_res.cohesive_groups:
+                if (3, cg) not in updated_pgs:
+                    updated_pgs.append((3, cg))
+            mesh_result = _dc_replace(
+                mesh_result,
+                num_nodes=coh_res.num_nodes_after,
+                physical_groups=tuple(updated_pgs),
+                cohesive_element_count=coh_res.num_cohesive_elements,
+                cohesive_groups=coh_res.cohesive_groups,
+            )
+
+        return mesh_result
+
+    @staticmethod
+    def _clip_solids_to_domain(
+        solids: List[Tuple[int, int]],
+        domain_dimtags: List[Tuple[int, int]],
+        sliver_tol: float,
+    ) -> Tuple[List[Tuple[int, int]], int]:
+        """Intersect ``solids`` with ``domain_dimtags`` and discard near-tangent slivers."""
+        if not solids:
+            return [], 0
+        clipped, _ = gmsh.model.occ.intersect(
+            solids,
+            domain_dimtags,
+            removeObject=True,
+            removeTool=False,
+        )
+        clipped_3d: List[Tuple[int, int]] = []
+        stray_non3d: List[Tuple[int, int]] = []
+        discarded = 0
+        for dt in clipped:
+            if dt[0] != 3:
+                stray_non3d.append(dt)
+                continue
+            vol_mass = abs(float(gmsh.model.occ.getMass(3, dt[1])))
+            if vol_mass <= sliver_tol:
+                gmsh.model.occ.remove([dt], recursive=True)
+                discarded += 1
+            else:
+                clipped_3d.append(dt)
+        if stray_non3d:
+            gmsh.model.occ.remove(stray_non3d, recursive=True)
+        return clipped_3d, discarded
+
+    @staticmethod
+    def _cleanup_after_void_cut(
+        *,
+        matrix_vol_tags: List[int],
+        inclusion_vol_tags: List[int],
+        scaled_domain_vol: float,
+        prune_floating_islands: bool,
+        island_rel_tol: float = 5e-3,
+        extra_vol_groups: Optional[Dict[str, List[int]]] = None,
+    ) -> Tuple[List[int], List[int]]:
+        """Remove unattached lower-dim entities and tiny severed floating solid islands."""
+        solid_set = set(matrix_vol_tags) | set(inclusion_vol_tags)
+        if extra_vol_groups:
+            for vtags in extra_vol_groups.values():
+                solid_set.update(vtags)
+        if not solid_set:
+            raise RuntimeError("Void subtraction removed 100% of the RVE solid volume.")
+
+        # 1. Remove any orphan 2D/1D/0D entities not bounding a surviving 3D solid
+        orphan_2d = [
+            (2, int(tag))
+            for _, tag in gmsh.model.getEntities(2)
+            if not (set(int(v) for v in gmsh.model.getAdjacencies(2, tag)[0]) & solid_set)
+        ]
+        if orphan_2d:
+            gmsh.model.occ.remove(orphan_2d, recursive=True)
+            gmsh.model.occ.synchronize()
+
+        bound_1d = {
+            abs(int(t))
+            for d, t in gmsh.model.getBoundary(
+                [(3, v) for v in sorted(solid_set)], oriented=False, recursive=False
+            )
+            for _, t in gmsh.model.getBoundary([(d, abs(int(t)))], oriented=False, recursive=False)
+        }
+        orphan_1d = [
+            (1, int(tag))
+            for _, tag in gmsh.model.getEntities(1)
+            if int(tag) not in bound_1d
+        ]
+        if orphan_1d:
+            gmsh.model.occ.remove(orphan_1d, recursive=True)
+            gmsh.model.occ.synchronize()
+
+        bound_0d = {
+            int(t)
+            for d, t in gmsh.model.getBoundary(
+                [(3, v) for v in sorted(solid_set)], oriented=False, recursive=True
+            )
+            if d == 0
+        }
+        orphan_0d = [
+            (0, int(tag))
+            for _, tag in gmsh.model.getEntities(0)
+            if int(tag) not in bound_0d
+        ]
+        if orphan_0d:
+            gmsh.model.occ.remove(orphan_0d, recursive=False)
+            gmsh.model.occ.synchronize()
+
+        if not prune_floating_islands or len(solid_set) <= 1:
+            return matrix_vol_tags, inclusion_vol_tags
+
+        # 2. Connected components of 3D solids via shared 2D internal faces
+        adj_graph: Dict[int, Set[int]] = {v: set() for v in solid_set}
+        for _, stag in gmsh.model.getEntities(2):
+            adj_v = [int(v) for v in gmsh.model.getAdjacencies(2, stag)[0] if int(v) in solid_set]
+            if len(adj_v) >= 2:
+                for i in range(len(adj_v)):
+                    for j in range(i + 1, len(adj_v)):
+                        adj_graph[adj_v[i]].add(adj_v[j])
+                        adj_graph[adj_v[j]].add(adj_v[i])
+
+        visited: Set[int] = set()
+        components: List[List[int]] = []
+        for v in sorted(solid_set):
+            if v in visited:
+                continue
+            comp: List[int] = []
+            stack = [v]
+            visited.add(v)
+            while stack:
+                curr = stack.pop()
+                comp.append(curr)
+                for nbr in adj_graph[curr]:
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        stack.append(nbr)
+            components.append(comp)
+
+        if len(components) <= 1:
+            return matrix_vol_tags, inclusion_vol_tags
+
+        comp_vols = [
+            sum(abs(float(gmsh.model.occ.getMass(3, v))) for v in comp)
+            for comp in components
+        ]
+        main_idx = int(np.argmax(comp_vols))
+        to_prune: Set[int] = set()
+        for idx, (comp, cvol) in enumerate(zip(components, comp_vols)):
+            if idx == main_idx:
+                continue
+            if cvol <= island_rel_tol * scaled_domain_vol:
+                to_prune.update(comp)
+
+        if to_prune:
+            gmsh.model.occ.remove([(3, v) for v in sorted(to_prune)], recursive=True)
+            gmsh.model.occ.synchronize()
+            matrix_vol_tags = [v for v in matrix_vol_tags if v not in to_prune]
+            inclusion_vol_tags = [v for v in inclusion_vol_tags if v not in to_prune]
+            if extra_vol_groups:
+                for gname in list(extra_vol_groups.keys()):
+                    extra_vol_groups[gname] = [
+                        v for v in extra_vol_groups[gname] if v not in to_prune
+                    ]
+
+        return matrix_vol_tags, inclusion_vol_tags
 
     def _collect_all_surface_infos(
         self,
@@ -842,6 +1190,7 @@ class _BasePackingMesher3D:
         matrix_vol_set: Set[int],
         inclusion_vol_set: Set[int],
         inclusion_group_name: str,
+        extra_vol_sets: Optional[Dict[str, Set[int]]] = None,
     ) -> List[_SurfaceInfo]:
         """Collect scale-invariant geometric and material metadata for all 2D surfaces."""
         infos: List[_SurfaceInfo] = []
@@ -850,7 +1199,11 @@ class _BasePackingMesher3D:
             bbox_lo, bbox_hi, plane_lo, plane_hi, com = _exact_surface_geometry(itag)
             area = abs(float(gmsh.model.occ.getMass(2, itag)))
             material = _surface_material(
-                itag, matrix_vol_set, inclusion_vol_set, inclusion_group_name
+                itag,
+                matrix_vol_set,
+                inclusion_vol_set,
+                inclusion_group_name,
+                extra_vol_sets=extra_vol_sets,
             )
             infos.append(
                 _SurfaceInfo(
@@ -997,16 +1350,29 @@ class _BasePackingMesher3D:
                 gmsh.option.setNumber("Geometry.Tolerance", old_geom_tol)
 
     def _collect_interface_surfaces(
-        self, matrix_vol_set: Set[int], inclusion_vol_set: Set[int]
+        self,
+        matrix_vol_set: Set[int],
+        inclusion_vol_set: Set[int],
+        extra_vol_sets: Optional[Dict[str, Set[int]]] = None,
     ) -> List[int]:
-        """Collect all 2D surfaces shared between matrix and inclusion volumes."""
-        if not matrix_vol_set or not inclusion_vol_set:
+        """Collect all 2D surfaces shared between distinct bulk material phases."""
+        phase_sets: List[Set[int]] = []
+        if matrix_vol_set:
+            phase_sets.append(matrix_vol_set)
+        if inclusion_vol_set:
+            phase_sets.append(inclusion_vol_set)
+        if extra_vol_sets:
+            for vset in extra_vol_sets.values():
+                if vset:
+                    phase_sets.append(vset)
+        if len(phase_sets) < 2:
             return []
         interface_tags: List[int] = []
         for _, tag in gmsh.model.getEntities(2):
             adj_vols, _ = gmsh.model.getAdjacencies(2, tag)
             adj_set = {int(v) for v in adj_vols}
-            if (adj_set & matrix_vol_set) and (adj_set & inclusion_vol_set):
+            matched_phases = sum(1 for pset in phase_sets if adj_set & pset)
+            if matched_phases >= 2:
                 interface_tags.append(int(tag))
         return sorted(interface_tags)
 
@@ -1031,6 +1397,27 @@ class _BasePackingMesher3D:
                     break
         return sorted(exterior)
 
+    def _collect_void_surfaces(
+        self,
+        matrix_vol_set: Set[int],
+        inclusion_vol_set: Set[int],
+        exterior_surface_set: Set[int],
+    ) -> List[int]:
+        """Collect internal void cavity wall surfaces (interior 2D faces bounding exactly 1 solid)."""
+        solid_set = matrix_vol_set | inclusion_vol_set
+        if not solid_set:
+            return []
+        void_tags: List[int] = []
+        for _, tag in gmsh.model.getEntities(2):
+            itag = int(tag)
+            if itag in exterior_surface_set:
+                continue
+            adj_vols, _ = gmsh.model.getAdjacencies(2, itag)
+            adj_solid = {int(v) for v in adj_vols} & solid_set
+            if len(adj_solid) == 1:
+                void_tags.append(itag)
+        return sorted(void_tags)
+
     def _create_physical_groups(
         self,
         *,
@@ -1041,10 +1428,13 @@ class _BasePackingMesher3D:
         inclusion_vol_tags: List[int],
         inclusion_group_name: str,
         interface_surfaces: List[int],
+        void_surfaces: Optional[List[int]] = None,
         surface_groups: bool,
         composite_surface_groups: bool,
         anchor_node_groups: bool,
         interface_group: bool,
+        void_surface_group: bool = False,
+        interphase_vol_groups: Optional[Dict[str, List[int]]] = None,
     ) -> None:
         """Create requested 3D, 2D, and 0D physical groups in the Gmsh model."""
         if matrix_vol_tags:
@@ -1053,6 +1443,12 @@ class _BasePackingMesher3D:
         if inclusion_vol_tags:
             pg = gmsh.model.addPhysicalGroup(3, inclusion_vol_tags)
             gmsh.model.setPhysicalName(3, pg, inclusion_group_name)
+        if interphase_vol_groups:
+            for gname, vtags in interphase_vol_groups.items():
+                uniq_v = sorted(set(vtags))
+                if uniq_v:
+                    pg = gmsh.model.addPhysicalGroup(3, uniq_v)
+                    gmsh.model.setPhysicalName(3, pg, gname)
 
         face_tol = max(extent * 1e-6, 1e-15)
 
@@ -1070,7 +1466,13 @@ class _BasePackingMesher3D:
                     ):
                         grouped.setdefault((s.material, side_cap), []).append(s.tag)
 
-            for mat in ("Matrix", inclusion_group_name):
+            mat_names_ordered = ["Matrix", inclusion_group_name]
+            if interphase_vol_groups:
+                for gname in interphase_vol_groups:
+                    if gname not in mat_names_ordered:
+                        mat_names_ordered.append(gname)
+
+            for mat in mat_names_ordered:
                 for _, _, side_cap, _ in _SIDE_SPECS:
                     tags = grouped.get((mat, side_cap))
                     if tags:
@@ -1101,13 +1503,21 @@ class _BasePackingMesher3D:
             pg = gmsh.model.addPhysicalGroup(2, interface_surfaces)
             gmsh.model.setPhysicalName(2, pg, "Interface")
 
+        if void_surface_group and void_surfaces:
+            pg = gmsh.model.addPhysicalGroup(2, sorted(void_surfaces))
+            gmsh.model.setPhysicalName(2, pg, "VoidSurface")
+
         if anchor_node_groups:
             self._add_anchor_node_physical_groups(domain, extent)
 
     def _add_anchor_node_physical_groups(
         self, domain: BoxDomain3D, extent: float
     ) -> None:
-        """Create 0D physical groups ``anchor_xyz``, ``anchor_yz``, and ``anchor_z``."""
+        """Create 0D physical groups ``anchor_xyz``, ``anchor_yz``, and ``anchor_z``.
+
+        Uses exact box corners when present; if a corner was removed by a void cut,
+        deterministically selects 3 maximally non-collinear surviving exterior vertices.
+        """
         tol = max(extent * 1e-5, 1e-15)
         targets = {
             "anchor_xyz": np.array(
@@ -1127,6 +1537,8 @@ class _BasePackingMesher3D:
             (int(tag), np.asarray(gmsh.model.getValue(0, tag, []), dtype=np.float64))
             for _, tag in gmsh.model.getEntities(0)
         ]
+        exact_tags: Dict[str, int] = {}
+        missing_corner = False
         for name, target in targets.items():
             best_tag = None
             best_dist = math.inf
@@ -1136,12 +1548,80 @@ class _BasePackingMesher3D:
                     best_dist = dist
                     best_tag = tag
             if best_tag is None or best_dist > tol:
-                raise RuntimeError(
-                    f"Could not locate geometric point entity for '{name}' near "
-                    f"{target.tolist()} (nearest distance {best_dist:.3e})."
-                )
-            pg = gmsh.model.addPhysicalGroup(0, [best_tag])
+                missing_corner = True
+                break
+            exact_tags[name] = best_tag
+
+        if not missing_corner and len(set(exact_tags.values())) == 3:
+            for name, btag in exact_tags.items():
+                pg = gmsh.model.addPhysicalGroup(0, [btag])
+                gmsh.model.setPhysicalName(0, pg, name)
+            return
+
+        # Fallback when a void cut removed one or more box corners
+        selected = self._select_noncollinear_anchor_points(pts, domain, tol)
+        for name, btag in selected.items():
+            pg = gmsh.model.addPhysicalGroup(0, [btag])
             gmsh.model.setPhysicalName(0, pg, name)
+
+    @staticmethod
+    def _select_noncollinear_anchor_points(
+        pts: Sequence[Tuple[int, np.ndarray]],
+        domain: Union[BoxDomain3D, PrismDomain3D],
+        tol: float,
+    ) -> Dict[str, int]:
+        """Select 3 well-separated, non-collinear 0D point entities for mechanical anchoring."""
+        if len(pts) < 3:
+            raise RuntimeError(
+                f"Need at least 3 geometric vertices for anchor node groups, found {len(pts)}."
+            )
+
+        # Prefer vertices on z == origin[2] bottom plane if 3 non-collinear points exist there
+        z0 = float(domain.origin[2])
+        z0_pts = [(t, c) for t, c in pts if abs(float(c[2]) - z0) <= tol]
+
+        for pool in (z0_pts, list(pts)):
+            if len(pool) < 3:
+                continue
+            tag_xyz, c_xyz = min(
+                pool,
+                key=lambda item: (
+                    round(float(item[1][2]), 9),
+                    round(float(item[1][1]), 9),
+                    round(float(item[1][0]), 9),
+                    item[0],
+                ),
+            )
+            rem1 = [(t, c) for t, c in pool if t != tag_xyz]
+            tag_yz, c_yz = max(
+                rem1,
+                key=lambda item: (float(np.linalg.norm(item[1] - c_xyz)), -item[0]),
+            )
+            base_vec = c_yz - c_xyz
+            base_len = float(np.linalg.norm(base_vec))
+            if base_len <= tol:
+                continue
+            rem2 = [(t, c) for t, c in rem1 if t != tag_yz]
+            if not rem2:
+                continue
+            tag_z, c_z = max(
+                rem2,
+                key=lambda item: (
+                    float(np.linalg.norm(np.cross(base_vec, item[1] - c_xyz))) / base_len,
+                    -item[0],
+                ),
+            )
+            alt = float(np.linalg.norm(np.cross(base_vec, c_z - c_xyz))) / base_len
+            if alt > tol:
+                return {
+                    "anchor_xyz": tag_xyz,
+                    "anchor_yz": tag_yz,
+                    "anchor_z": tag_z,
+                }
+
+        raise RuntimeError(
+            "Could not locate 3 non-collinear geometric vertices for anchor node groups."
+        )
 
     def _configure_mesh_sizing(
         self,
@@ -1158,6 +1638,12 @@ class _BasePackingMesher3D:
         boundary_refinement_distance: Optional[float],
         interface_surfaces: List[int],
         exterior_surfaces: List[int],
+        void_mesh_size: Optional[float] = None,
+        void_surfaces: Optional[List[int]] = None,
+        coating_surfaces: Optional[List[int]] = None,
+        coating_mesh_size: Optional[float] = None,
+        coating_min_thickness: Optional[float] = None,
+        coating_total_thickness: Optional[float] = None,
     ) -> None:
         """Apply uniform or Distance+Threshold background mesh sizing fields."""
         if has_inclusions and avg_inclusion_radius is not None and avg_inclusion_radius > 0.0:
@@ -1167,31 +1653,77 @@ class _BasePackingMesher3D:
         else:
             auto_size = extent / 8.0
 
-        if uniform_mesh:
+        has_coating_field = bool(
+            coating_surfaces
+            and coating_mesh_size is not None
+            and coating_mesh_size > 0.0
+        )
+
+        if uniform_mesh and not has_coating_field:
             target_size = mesh_size_factor if mesh_size_factor is not None else auto_size
             gmsh.option.setNumber("Mesh.MeshSizeMin", 0.1 * target_size)
             gmsh.option.setNumber("Mesh.MeshSizeMax", target_size)
             # Curvature-aware refinement (bounded by [0.1*target_size, target_size])
-            # prevents coarse uniform sizes from flattening curved NURBS/pipe caps
-            # or losing inclusion volume on high-curvature surfaces.
+            # prevents coarse uniform sizes from flattening curved NURBS/pipe/void caps
+            # or losing inclusion/void volume on high-curvature surfaces.
             gmsh.option.setNumber(
                 "Mesh.MeshSizeFromCurvature", 12 if has_inclusions else 0
             )
             gmsh.model.mesh.setSize(gmsh.model.getEntities(0), target_size)
             return
 
+        if uniform_mesh and has_coating_field:
+            assert coating_surfaces is not None and coating_mesh_size is not None
+            target_size = mesh_size_factor if mesh_size_factor is not None else auto_size
+            h_coat = min(target_size, float(coating_mesh_size))
+            min_t = (
+                float(coating_min_thickness)
+                if coating_min_thickness is not None
+                else h_coat
+            )
+            tot_t = (
+                float(coating_total_thickness)
+                if coating_total_thickness is not None
+                else min_t
+            )
+            avg_r = float(avg_inclusion_radius) if avg_inclusion_radius else tot_t
+            f_cdist = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(f_cdist, "SurfacesList", coating_surfaces)
+            gmsh.model.mesh.field.setNumber(f_cdist, "Sampling", 100)
+            f_cthresh = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(f_cthresh, "InField", f_cdist)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "SizeMin", h_coat)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "SizeMax", target_size)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "DistMin", 0.5 * min_t)
+            gmsh.model.mesh.field.setNumber(
+                f_cthresh, "DistMax", max(4.0 * tot_t, 0.5 * avg_r)
+            )
+            gmsh.model.mesh.field.setAsBackgroundMesh(f_cthresh)
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", 0.2 * h_coat)
+            gmsh.option.setNumber("Mesh.MeshSizeMax", target_size)
+            return
+
         base_size = mesh_size_factor if mesh_size_factor is not None else auto_size
         inc_size = inclusion_mesh_size if inclusion_mesh_size is not None else base_size
+        v_size = void_mesh_size if void_mesh_size is not None else inc_size
         mat_size = matrix_mesh_size if matrix_mesh_size is not None else base_size
         bnd_size = (
             boundary_mesh_size
             if boundary_mesh_size is not None
-            else min(inc_size, mat_size)
+            else min(inc_size, v_size, mat_size)
         )
         i_dist = (
             interface_refinement_distance
             if interface_refinement_distance is not None
             else 3.0 * inc_size
+        )
+        v_dist = (
+            interface_refinement_distance
+            if interface_refinement_distance is not None
+            else 3.0 * v_size
         )
         b_dist = (
             boundary_refinement_distance
@@ -1200,6 +1732,35 @@ class _BasePackingMesher3D:
         )
 
         field_ids: List[int] = []
+        if has_coating_field:
+            assert coating_surfaces is not None and coating_mesh_size is not None
+            h_coat = min(mat_size, float(coating_mesh_size))
+            min_t = (
+                float(coating_min_thickness)
+                if coating_min_thickness is not None
+                else h_coat
+            )
+            tot_t = (
+                float(coating_total_thickness)
+                if coating_total_thickness is not None
+                else min_t
+            )
+            avg_r = float(avg_inclusion_radius) if avg_inclusion_radius else tot_t
+            f_cdist = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(f_cdist, "SurfacesList", coating_surfaces)
+            gmsh.model.mesh.field.setNumber(f_cdist, "Sampling", 100)
+            f_cthresh = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(f_cthresh, "InField", f_cdist)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "SizeMin", h_coat)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "SizeMax", mat_size)
+            gmsh.model.mesh.field.setNumber(f_cthresh, "DistMin", 0.5 * min_t)
+            gmsh.model.mesh.field.setNumber(
+                f_cthresh, "DistMax", max(4.0 * tot_t, 0.5 * avg_r)
+            )
+            field_ids.append(f_cthresh)
+        else:
+            h_coat = min(inc_size, v_size, mat_size, bnd_size)
+
         if interface_surfaces:
             f_dist = gmsh.model.mesh.field.add("Distance")
             gmsh.model.mesh.field.setNumbers(f_dist, "SurfacesList", interface_surfaces)
@@ -1211,6 +1772,18 @@ class _BasePackingMesher3D:
             gmsh.model.mesh.field.setNumber(f_thresh, "DistMin", 0.0)
             gmsh.model.mesh.field.setNumber(f_thresh, "DistMax", i_dist)
             field_ids.append(f_thresh)
+
+        if void_surfaces:
+            f_vdist = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(f_vdist, "SurfacesList", void_surfaces)
+            gmsh.model.mesh.field.setNumber(f_vdist, "Sampling", 100)
+            f_vthresh = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(f_vthresh, "InField", f_vdist)
+            gmsh.model.mesh.field.setNumber(f_vthresh, "SizeMin", v_size)
+            gmsh.model.mesh.field.setNumber(f_vthresh, "SizeMax", mat_size)
+            gmsh.model.mesh.field.setNumber(f_vthresh, "DistMin", 0.0)
+            gmsh.model.mesh.field.setNumber(f_vthresh, "DistMax", v_dist)
+            field_ids.append(f_vthresh)
 
         if exterior_surfaces and bnd_size < mat_size:
             f_bdist = gmsh.model.mesh.field.add("Distance")
@@ -1224,8 +1797,8 @@ class _BasePackingMesher3D:
             gmsh.model.mesh.field.setNumber(f_bthresh, "DistMax", b_dist)
             field_ids.append(f_bthresh)
 
-        min_s = min(inc_size, mat_size, bnd_size)
-        max_s = max(inc_size, mat_size, bnd_size)
+        min_s = min(inc_size, v_size, mat_size, bnd_size, h_coat)
+        max_s = max(inc_size, v_size, mat_size, bnd_size)
         gmsh.option.setNumber("Mesh.MeshSizeMin", 0.1 * min_s)
         gmsh.option.setNumber("Mesh.MeshSizeMax", max_s)
 
@@ -1326,12 +1899,30 @@ class _BasePackingMesher3D:
 
         p_start = coords_src[0] + delta
         p_end = coords_src[-1] + delta
-        n_start = min(
-            dst_vnodes, key=lambda item: float(np.linalg.norm(item[1] - p_start))
-        )[0]
-        n_end = min(
-            dst_vnodes, key=lambda item: float(np.linalg.norm(item[1] - p_end))
-        )[0]
+        is_closed = chain_src[0] == chain_src[-1]
+
+        if not dst_vnodes:
+            if not is_closed:
+                return False
+            # Vertexless periodic closed loop: create seam node on c_dst at p_start
+            seam_tag = int(gmsh.model.mesh.getMaxNodeTag()) + 1
+            seam_param = gmsh.model.getParametrization(1, c_dst, p_start.tolist())
+            gmsh.model.mesh.addNodes(
+                1, c_dst, [seam_tag], p_start.tolist(), list(seam_param)
+            )
+            n_start = seam_tag
+            n_end = seam_tag
+        else:
+            n_start = min(
+                dst_vnodes, key=lambda item: float(np.linalg.norm(item[1] - p_start))
+            )[0]
+            n_end = (
+                n_start
+                if is_closed
+                else min(
+                    dst_vnodes, key=lambda item: float(np.linalg.norm(item[1] - p_end))
+                )[0]
+            )
 
         interior_coords = coords_src[1:-1] + delta[np.newaxis, :]
         max_tag = int(gmsh.model.mesh.getMaxNodeTag())
@@ -1529,6 +2120,8 @@ class _BasePackingMesher3D:
         *,
         matrix_vol_tags: Sequence[int],
         inclusion_vol_tags: Sequence[int],
+        interphase_vol_groups: Optional[Dict[str, List[int]]] = None,
+        inclusion_group_name: str = "Inclusion",
     ) -> Dict[str, object]:
         """Extract node count, tet count, and exact tetrahedral volumes from Gmsh."""
         node_tags, coords_flat, _ = gmsh.model.mesh.getNodes()
@@ -1539,6 +2132,10 @@ class _BasePackingMesher3D:
                 "num_elements": 0,
                 "matrix_volume": 0.0,
                 "inclusion_volume": 0.0,
+                "interphase_volume": 0.0,
+                "interphase_layer_volumes": (),
+                "num_interphase_elements": 0,
+                "phase_volumes": {},
                 "total_volume": 0.0,
                 "mesh_volume_fraction": 0.0,
             }
@@ -1569,17 +2166,196 @@ class _BasePackingMesher3D:
 
         matrix_volume = float(np.sum(mat_vols))
         inclusion_volume = float(np.sum(inc_vols))
-        total_volume = matrix_volume + inclusion_volume
+
+        phase_volumes: Dict[str, float] = {}
+        if len(mat_tets) > 0 or matrix_volume > 0.0:
+            phase_volumes["Matrix"] = matrix_volume
+        if len(inc_tets) > 0 or inclusion_volume > 0.0:
+            phase_volumes[inclusion_group_name] = inclusion_volume
+
+        interphase_volume = 0.0
+        num_interphase_elements = 0
+        interphase_layer_vols: List[Tuple[str, float]] = []
+        if interphase_vol_groups:
+            for gname, vtags in interphase_vol_groups.items():
+                it_tets = _extract_tets(vtags)
+                it_vol = float(np.sum(_signed_tet_volumes(coords_sorted, it_tets)))
+                interphase_volume += it_vol
+                num_interphase_elements += int(len(it_tets))
+                interphase_layer_vols.append((gname, it_vol))
+                phase_volumes[gname] = it_vol
+
+        total_volume = matrix_volume + inclusion_volume + interphase_volume
         vf = inclusion_volume / total_volume if total_volume > 0.0 else 0.0
 
         return {
             "num_nodes": num_nodes,
-            "num_elements": int(len(mat_tets) + len(inc_tets)),
+            "num_elements": int(len(mat_tets) + len(inc_tets) + num_interphase_elements),
             "matrix_volume": matrix_volume,
             "inclusion_volume": inclusion_volume,
+            "interphase_volume": interphase_volume,
+            "interphase_layer_volumes": tuple(interphase_layer_vols),
+            "num_interphase_elements": num_interphase_elements,
+            "phase_volumes": phase_volumes,
             "total_volume": total_volume,
             "mesh_volume_fraction": vf,
         }
+
+    def _build_single_nurbs_solid_at_origin(
+        self,
+        body: RigidNURBSParticle3D,
+        origin: np.ndarray,
+        base_shift: np.ndarray,
+        scale_factor: float,
+        invert_v: bool,
+    ) -> Tuple[int, int]:
+        """Build one sewn 2-patch watertight OCC NURBS solid in normalized coordinates."""
+        surf = body.shape.surface
+        uk_u, um_u = _unique_knots_and_multiplicities(surf.knots_u)
+        v_min = float(surf.knots_v[surf.degree_v])
+        v_max = float(surf.knots_v[surf.num_v_ctrl])
+        v_mid = 0.5 * (v_min + v_max)
+
+        surface_tags: List[int] = []
+        temp_points: List[int] = []
+
+        for v0, v1 in ((v_min, v_mid), (v_mid, v_max)):
+            ctrl_sub, w_sub, kv_sub = _extract_clamped_v_subpatch(
+                surf, v0, v1, invert_v=invert_v
+            )
+            nu, nv_sub, _ = ctrl_sub.shape
+            world_flat = body.transform_points(
+                ctrl_sub.reshape(-1, 3), shift=base_shift
+            )
+            norm_ctrl = (
+                (world_flat - origin[np.newaxis, :]) * scale_factor
+            ).reshape(nu, nv_sub, 3)
+
+            # Column-major ordering: u varies fastest, then v
+            pt_tags: List[int] = []
+            weights_flat: List[float] = []
+            for j in range(nv_sub):
+                for i in range(nu):
+                    p = norm_ctrl[i, j]
+                    pt_tags.append(
+                        gmsh.model.occ.addPoint(float(p[0]), float(p[1]), float(p[2]))
+                    )
+                    weights_flat.append(float(w_sub[i, j]))
+
+            uk_v, um_v = _unique_knots_and_multiplicities(kv_sub)
+            s_tag = gmsh.model.occ.addBSplineSurface(
+                pt_tags,
+                nu,
+                degreeU=surf.degree_u,
+                degreeV=surf.degree_v,
+                weights=weights_flat,
+                knotsU=uk_u,
+                knotsV=uk_v,
+                multiplicitiesU=um_u,
+                multiplicitiesV=um_v,
+            )
+            surface_tags.append(int(s_tag))
+            temp_points.extend(pt_tags)
+
+        sl_tag = gmsh.model.occ.addSurfaceLoop(surface_tags, sewing=True)
+        vol_tag = gmsh.model.occ.addVolume([sl_tag])
+        if temp_points:
+            gmsh.model.occ.remove([(0, t) for t in temp_points], recursive=False)
+        return (3, int(vol_tag))
+
+    def _build_nurbs_body_solids(
+        self,
+        bodies: Sequence[RigidNURBSParticle3D],
+        domain: Union[BoxDomain3D, PrismDomain3D],
+        scale_factor: float,
+        *,
+        mirror_across_symmetric: bool = False,
+    ) -> List[Tuple[int, int]]:
+        """Construct normalized OCC solids for NURBS bodies (particles or voids) + periodic/mirror images."""
+        if not bodies:
+            return []
+
+        primary_ids = {id(b) for b in bodies}
+        if mirror_across_symmetric:
+            from fiber_matrix.generation.void_insertion_3d import (
+                expand_symmetric_mirror_voids,
+            )
+
+            active_bodies: List[RigidNURBSParticle3D] = list(
+                expand_symmetric_mirror_voids(
+                    bodies,  # type: ignore[arg-type]
+                    domain,
+                    mirror_across_symmetric=True,
+                )
+            )
+        else:
+            active_bodies = list(bodies)
+
+        solids: List[Tuple[int, int]] = []
+        origin = np.asarray(domain.origin, dtype=np.float64)
+
+        for body in active_bodies:
+            if id(body) in primary_ids:
+                wrapped_pos = domain.wrap_point(body.position)
+                base_shift = wrapped_pos - body.position
+            else:
+                base_shift = np.zeros(3, dtype=np.float64)
+
+            aabb_min, aabb_max = body.get_world_aabb(shift=base_shift)
+            eq_r = body.shape.compute_shape_metrics().equivalent_radius
+            shifts = domain.get_relevant_periodic_shifts(
+                aabb_min,
+                aabb_max,
+                margin=0.05 * eq_r,
+                include_zero=True,
+            )
+            if not shifts:
+                continue
+
+            invert_v = bool(getattr(body.shape, "_invert_orientation", False))
+            base_dt = self._build_single_nurbs_solid_at_origin(
+                body, origin, base_shift, scale_factor, invert_v=invert_v
+            )
+
+            mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
+            if mass <= 0.0:
+                gmsh.model.occ.remove([base_dt], recursive=True)
+                base_dt = self._build_single_nurbs_solid_at_origin(
+                    body, origin, base_shift, scale_factor, invert_v=(not invert_v)
+                )
+                mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
+                if mass <= 0.0:
+                    healed = gmsh.model.occ.healShapes(
+                        [base_dt], sewFaces=True, makeSolids=True
+                    )
+                    healed_3d = [dt for dt in healed if dt[0] == 3]
+                    if healed_3d:
+                        base_dt = (3, int(healed_3d[0][1]))
+                        mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
+                if mass <= 0.0:
+                    raise RuntimeError(
+                        f"OCC NURBS solid for body {body.index} has non-positive "
+                        f"volume ({mass:.3e}) after orientation correction."
+                    )
+
+            has_zero = False
+            for shift in shifts:
+                if float(np.linalg.norm(shift)) <= 1e-15:
+                    has_zero = True
+                    continue
+                copied = gmsh.model.occ.copy([base_dt])
+                delta = shift * scale_factor
+                gmsh.model.occ.translate(
+                    copied, float(delta[0]), float(delta[1]), float(delta[2])
+                )
+                solids.extend(dt for dt in copied if dt[0] == 3)
+
+            if has_zero:
+                solids.append(base_dt)
+            else:
+                gmsh.model.occ.remove([base_dt], recursive=True)
+
+        return solids
 
 
 class DeformableCylinderMesher3D(_BasePackingMesher3D):
@@ -1613,7 +2389,15 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
         interface_refinement_distance: Optional[float] = None,
         boundary_refinement_distance: Optional[float] = None,
         inclusion_group_name: str = "Fibers",
+        voids: Optional[Sequence[RigidNURBSParticle3D]] = None,
+        void_surface_group: bool = False,
+        void_mesh_size: Optional[float] = None,
+        mirror_across_symmetric: bool = False,
+        prune_floating_islands: bool = True,
         verbose: bool = False,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
     ) -> Mesh3DResult:
         """Generate a conforming 3D tetrahedral mesh for a deformable cylinder packing."""
         if centerline_samples is not None:
@@ -1627,7 +2411,12 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                 raise ValueError(
                     f"centerline_samples must be >= 2, got {centerline_samples}."
                 )
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
+        total_coat_t = coating.total_thickness if coating is not None else 0.0
         cyl_list = list(cylinders)
         for cyl in cyl_list:
             if not isinstance(cyl, DeformableCylinder3D):
@@ -1635,22 +2424,72 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                     "All elements of cylinders must be DeformableCylinder3D instances, "
                     f"got {type(cyl).__name__}."
                 )
-            kr = float(cyl.radius * cyl.max_curvature())
+            eff_r = float(cyl.radius + total_coat_t)
+            kr = float(eff_r * cyl.max_curvature())
             if kr >= 0.95:
                 raise ValueError(
                     f"Cylinder {cyl.index} has locally self-intersecting tube geometry: "
-                    f"radius * max_curvature = {kr:.4f} >= 0.95."
+                    f"(radius + coating) * max_curvature = {kr:.4f} >= 0.95."
+                )
+
+        void_list = list(voids) if voids is not None else []
+        for vd in void_list:
+            if not isinstance(vd, RigidNURBSParticle3D):
+                raise ValueError(
+                    "All elements of voids must be RigidNURBSVoid3D or RigidNURBSParticle3D "
+                    f"instances, got {type(vd).__name__}."
                 )
 
         avg_radius = (
             float(np.mean([c.radius for c in cyl_list])) if cyl_list else None
+        )
+        avg_void_radius = (
+            float(
+                np.mean(
+                    [v.shape.compute_shape_metrics().equivalent_radius for v in void_list]
+                )
+            )
+            if void_list
+            else None
         )
 
         def _build_solids(
             dom: BoxDomain3D, scale_factor: float
         ) -> List[Tuple[int, int]]:
             return self._build_cylinder_solids(
-                cyl_list, dom, scale_factor, centerline_samples
+                cyl_list,
+                dom,
+                scale_factor,
+                centerline_samples,
+                pad_radius_delta=total_coat_t if coating is not None else None,
+            )
+
+        def _build_coating_layers(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[str, List[Tuple[int, int]]]]:
+            assert coating is not None
+            layer_names = coating.layer_group_names()
+            out_layers: List[Tuple[str, List[Tuple[int, int]]]] = []
+            for lname, cum_t in zip(layer_names, coating.cumulative_thicknesses):
+                layer_vols = self._build_cylinder_solids(
+                    cyl_list,
+                    dom,
+                    scale_factor,
+                    centerline_samples,
+                    radius_delta=cum_t,
+                    pad_radius_delta=total_coat_t,
+                )
+                out_layers.append((lname, layer_vols))
+            return out_layers
+
+        def _build_voids(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[int, int]]:
+            return self._build_nurbs_body_solids(
+                void_list,
+                dom,
+                scale_factor,
+                mirror_across_symmetric=mirror_across_symmetric,
             )
 
         return self._run_meshing_pipeline(
@@ -1673,6 +2512,15 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
             boundary_refinement_distance=boundary_refinement_distance,
             inclusion_group_name=inclusion_group_name,
             verbose=verbose,
+            build_void_solids=_build_voids if void_list else None,
+            avg_void_radius=avg_void_radius,
+            void_surface_group=void_surface_group,
+            void_mesh_size=void_mesh_size,
+            prune_floating_islands=prune_floating_islands,
+            build_coating_layer_solids=_build_coating_layers if coating is not None else None,
+            coating=coating,
+            cohesive_interfaces=cohesive_interfaces,
+            cohesive_group_names=cohesive_group_names,
         )
 
     def _build_cylinder_solids(
@@ -1681,11 +2529,17 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
         domain: BoxDomain3D,
         scale_factor: float,
         centerline_samples: Optional[int],
+        *,
+        radius_delta: float = 0.0,
+        pad_radius_delta: Optional[float] = None,
     ) -> List[Tuple[int, int]]:
         """Construct normalized OCC solids for all cylinders and relevant periodic images."""
         inclusion_vols: List[Tuple[int, int]] = []
+        eff_pad_delta = float(pad_radius_delta) if pad_radius_delta is not None else float(radius_delta)
 
         for cyl in cylinders:
+            r_eff = float(cyl.radius + radius_delta)
+            r_pad = float(cyl.radius + eff_pad_delta)
             wrapped_mid = domain.wrap_point(cyl.midpoint)
             base_shift = wrapped_mid - cyl.midpoint
 
@@ -1714,11 +2568,11 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                     float(domain.max_corner[2]) - float(ends_base[1, 2]),
                 )
                 tilt_pad = (
-                    cyl.radius
+                    r_pad
                     * math.sqrt(max(0.0, 1.0 - min_tz * min_tz))
                     / safe_tz
                 )
-                pad_s = tilt_pad + (z_shortfall / safe_tz) + 0.75 * cyl.radius
+                pad_s = tilt_pad + (z_shortfall / safe_tz) + 0.75 * r_pad
                 if z_periodic:
                     pad_s = min(pad_s, 0.45 * cyl.length)
                 n_ext = max(n_samples + 4, 15)
@@ -1727,12 +2581,12 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                 )
                 pts_world = pts_ext + base_shift[np.newaxis, :]
                 tan0 = tans_ext[0]
-                aabb_min = pts_world.min(axis=0) - cyl.radius
-                aabb_max = pts_world.max(axis=0) + cyl.radius
+                aabb_min = pts_world.min(axis=0) - r_eff
+                aabb_max = pts_world.max(axis=0) + r_eff
                 raw_shifts = domain.get_relevant_periodic_shifts(
                     aabb_min,
                     aabb_max,
-                    margin=0.05 * cyl.radius,
+                    margin=0.05 * r_eff,
                     include_zero=True,
                     max_image=None,
                 )
@@ -1741,10 +2595,13 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                 shifts = [sh for sh in raw_shifts if abs(float(sh[2])) <= z_eps]
             else:
                 aabb_min, aabb_max = cyl.get_aabb(shift=base_shift)
+                if radius_delta > 0.0:
+                    aabb_min = aabb_min - radius_delta
+                    aabb_max = aabb_max + radius_delta
                 shifts = domain.get_relevant_periodic_shifts(
                     aabb_min,
                     aabb_max,
-                    margin=0.05 * cyl.radius,
+                    margin=0.05 * r_eff,
                     include_zero=True,
                 )
                 s_vals = np.linspace(0.0, cyl.length, n_samples, dtype=np.float64)
@@ -1755,7 +2612,7 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
                 continue
 
             pts_norm = (pts_world - domain.origin[np.newaxis, :]) * scale_factor
-            r_scaled = float(cyl.radius * scale_factor)
+            r_scaled = float(r_eff * scale_factor)
 
             is_straight = (
                 cyl.max_deflection() <= 1e-10 * cyl.radius and not cyl.has_waviness
@@ -1895,9 +2752,21 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
         interface_refinement_distance: Optional[float] = None,
         boundary_refinement_distance: Optional[float] = None,
         inclusion_group_name: str = "Particles",
+        voids: Optional[Sequence[RigidNURBSParticle3D]] = None,
+        void_surface_group: bool = False,
+        void_mesh_size: Optional[float] = None,
+        mirror_across_symmetric: bool = False,
+        prune_floating_islands: bool = True,
         verbose: bool = False,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
     ) -> Mesh3DResult:
         """Generate a conforming 3D tetrahedral mesh for a rigid NURBS particle packing."""
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
         part_list = list(particles)
         for part in part_list:
             if not isinstance(part, RigidNURBSParticle3D):
@@ -1905,6 +2774,32 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
                     "All elements of particles must be RigidNURBSParticle3D instances, "
                     f"got {type(part).__name__}."
                 )
+
+        void_list = list(voids) if voids is not None else []
+        for vd in void_list:
+            if not isinstance(vd, RigidNURBSParticle3D):
+                raise ValueError(
+                    "All elements of voids must be RigidNURBSVoid3D or RigidNURBSParticle3D "
+                    f"instances, got {type(vd).__name__}."
+                )
+
+        # Precompute & validate normal-offset NURBS particle layers before launching Gmsh
+        coating_particle_layers: List[Tuple[str, List[RigidNURBSParticle3D]]] = []
+        if coating is not None and part_list:
+            layer_names = coating.layer_group_names()
+            for lname, cum_t in zip(layer_names, coating.cumulative_thicknesses):
+                offset_parts: List[RigidNURBSParticle3D] = []
+                for p in part_list:
+                    off_shape = offset_closed_nurbs_shape(p.shape, cum_t)
+                    offset_parts.append(
+                        RigidNURBSParticle3D(
+                            index=p.index,
+                            shape=off_shape,
+                            position=p.position,
+                            quaternion=p.quaternion,
+                        )
+                    )
+                coating_particle_layers.append((lname, offset_parts))
 
         avg_radius = (
             float(
@@ -1915,11 +2810,38 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
             if part_list
             else None
         )
+        avg_void_radius = (
+            float(
+                np.mean(
+                    [v.shape.compute_shape_metrics().equivalent_radius for v in void_list]
+                )
+            )
+            if void_list
+            else None
+        )
 
         def _build_solids(
             dom: BoxDomain3D, scale_factor: float
         ) -> List[Tuple[int, int]]:
-            return self._build_particle_solids(part_list, dom, scale_factor)
+            return self._build_nurbs_body_solids(part_list, dom, scale_factor)
+
+        def _build_coating_layers(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[str, List[Tuple[int, int]]]]:
+            return [
+                (lname, self._build_nurbs_body_solids(offset_parts, dom, scale_factor))
+                for lname, offset_parts in coating_particle_layers
+            ]
+
+        def _build_voids(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[int, int]]:
+            return self._build_nurbs_body_solids(
+                void_list,
+                dom,
+                scale_factor,
+                mirror_across_symmetric=mirror_across_symmetric,
+            )
 
         return self._run_meshing_pipeline(
             domain=domain,
@@ -1941,6 +2863,17 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
             boundary_refinement_distance=boundary_refinement_distance,
             inclusion_group_name=inclusion_group_name,
             verbose=verbose,
+            build_void_solids=_build_voids if void_list else None,
+            avg_void_radius=avg_void_radius,
+            void_surface_group=void_surface_group,
+            void_mesh_size=void_mesh_size,
+            prune_floating_islands=prune_floating_islands,
+            build_coating_layer_solids=(
+                _build_coating_layers if coating_particle_layers else None
+            ),
+            coating=coating,
+            cohesive_interfaces=cohesive_interfaces,
+            cohesive_group_names=cohesive_group_names,
         )
 
     def _build_single_nurbs_solid(
@@ -1952,58 +2885,9 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
         invert_v: bool,
     ) -> Tuple[int, int]:
         """Build one sewn 2-patch watertight OCC NURBS solid in normalized coordinates."""
-        surf = particle.shape.surface
-        uk_u, um_u = _unique_knots_and_multiplicities(surf.knots_u)
-        v_min = float(surf.knots_v[surf.degree_v])
-        v_max = float(surf.knots_v[surf.num_v_ctrl])
-        v_mid = 0.5 * (v_min + v_max)
-
-        surface_tags: List[int] = []
-        temp_points: List[int] = []
-
-        for v0, v1 in ((v_min, v_mid), (v_mid, v_max)):
-            ctrl_sub, w_sub, kv_sub = _extract_clamped_v_subpatch(
-                surf, v0, v1, invert_v=invert_v
-            )
-            nu, nv_sub, _ = ctrl_sub.shape
-            world_flat = particle.transform_points(
-                ctrl_sub.reshape(-1, 3), shift=base_shift
-            )
-            norm_ctrl = (
-                (world_flat - domain.origin[np.newaxis, :]) * scale_factor
-            ).reshape(nu, nv_sub, 3)
-
-            # Column-major ordering: u varies fastest, then v
-            pt_tags: List[int] = []
-            weights_flat: List[float] = []
-            for j in range(nv_sub):
-                for i in range(nu):
-                    p = norm_ctrl[i, j]
-                    pt_tags.append(
-                        gmsh.model.occ.addPoint(float(p[0]), float(p[1]), float(p[2]))
-                    )
-                    weights_flat.append(float(w_sub[i, j]))
-
-            uk_v, um_v = _unique_knots_and_multiplicities(kv_sub)
-            s_tag = gmsh.model.occ.addBSplineSurface(
-                pt_tags,
-                nu,
-                degreeU=surf.degree_u,
-                degreeV=surf.degree_v,
-                weights=weights_flat,
-                knotsU=uk_u,
-                knotsV=uk_v,
-                multiplicitiesU=um_u,
-                multiplicitiesV=um_v,
-            )
-            surface_tags.append(int(s_tag))
-            temp_points.extend(pt_tags)
-
-        sl_tag = gmsh.model.occ.addSurfaceLoop(surface_tags, sewing=True)
-        vol_tag = gmsh.model.occ.addVolume([sl_tag])
-        if temp_points:
-            gmsh.model.occ.remove([(0, t) for t in temp_points], recursive=False)
-        return (3, int(vol_tag))
+        return self._build_single_nurbs_solid_at_origin(
+            particle, domain.origin, base_shift, scale_factor, invert_v=invert_v
+        )
 
     def _build_particle_solids(
         self,
@@ -2012,115 +2896,170 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
         scale_factor: float,
     ) -> List[Tuple[int, int]]:
         """Construct normalized OCC solids for all NURBS particles and periodic images."""
-        inclusion_vols: List[Tuple[int, int]] = []
+        return self._build_nurbs_body_solids(particles, domain, scale_factor)
 
-        for particle in particles:
-            wrapped_pos = domain.wrap_point(particle.position)
-            base_shift = wrapped_pos - particle.position
-            aabb_min, aabb_max = particle.get_world_aabb(shift=base_shift)
-            eq_r = particle.shape.compute_shape_metrics().equivalent_radius
-            shifts = domain.get_relevant_periodic_shifts(
-                aabb_min,
-                aabb_max,
-                margin=0.05 * eq_r,
-                include_zero=True,
-            )
-            if not shifts:
-                continue
 
-            invert_v = bool(getattr(particle.shape, "_invert_orientation", False))
-            base_dt = self._build_single_nurbs_solid(
-                particle, domain, base_shift, scale_factor, invert_v=invert_v
-            )
+class VoidMesher3D(_BasePackingMesher3D):
+    """Conforming 3D volume mesher for porous pure-matrix RVEs with subtracted NURBS voids."""
 
-            # Verify strictly positive solid orientation / volume
-            mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
-            if mass <= 0.0:
-                gmsh.model.occ.remove([base_dt], recursive=True)
-                base_dt = self._build_single_nurbs_solid(
-                    particle, domain, base_shift, scale_factor, invert_v=(not invert_v)
+    def __init__(self, mesh_name: str = "VoidPackingRVE3D") -> None:
+        super().__init__(mesh_name=mesh_name)
+
+    def create_mesh(
+        self,
+        voids: Sequence[RigidNURBSParticle3D],
+        domain: BoxDomain3D,
+        *,
+        mesh_size_factor: Optional[float] = None,
+        visualize_gui: bool = False,
+        check_periodicity: bool = False,
+        surface_groups: bool = False,
+        composite_surface_groups: bool = False,
+        anchor_node_groups: bool = False,
+        void_surface_group: bool = False,
+        uniform_mesh: bool = True,
+        void_mesh_size: Optional[float] = None,
+        matrix_mesh_size: Optional[float] = None,
+        boundary_mesh_size: Optional[float] = None,
+        interface_refinement_distance: Optional[float] = None,
+        boundary_refinement_distance: Optional[float] = None,
+        mirror_across_symmetric: bool = False,
+        prune_floating_islands: bool = True,
+        verbose: bool = False,
+    ) -> Mesh3DResult:
+        """Generate a conforming porous 3D tetrahedral mesh with voids subtracted from Matrix."""
+        void_list = list(voids)
+        for vd in void_list:
+            if not isinstance(vd, RigidNURBSParticle3D):
+                raise ValueError(
+                    "All elements of voids must be RigidNURBSVoid3D or RigidNURBSParticle3D "
+                    f"instances, got {type(vd).__name__}."
                 )
-                mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
-                if mass <= 0.0:
-                    healed = gmsh.model.occ.healShapes(
-                        [base_dt], sewFaces=True, makeSolids=True
-                    )
-                    healed_3d = [dt for dt in healed if dt[0] == 3]
-                    if healed_3d:
-                        base_dt = (3, int(healed_3d[0][1]))
-                        mass = float(gmsh.model.occ.getMass(3, base_dt[1]))
-                if mass <= 0.0:
-                    raise RuntimeError(
-                        f"OCC NURBS solid for particle {particle.index} has non-positive "
-                        f"volume ({mass:.3e}) after orientation correction."
-                    )
 
-            has_zero = False
-            for shift in shifts:
-                if float(np.linalg.norm(shift)) <= 1e-15:
-                    has_zero = True
-                    continue
-                copied = gmsh.model.occ.copy([base_dt])
-                delta = shift * scale_factor
-                gmsh.model.occ.translate(
-                    copied, float(delta[0]), float(delta[1]), float(delta[2])
+        avg_void_radius = (
+            float(
+                np.mean(
+                    [v.shape.compute_shape_metrics().equivalent_radius for v in void_list]
                 )
-                inclusion_vols.extend(dt for dt in copied if dt[0] == 3)
+            )
+            if void_list
+            else None
+        )
 
-            if has_zero:
-                inclusion_vols.append(base_dt)
-            else:
-                gmsh.model.occ.remove([base_dt], recursive=True)
+        def _build_empty(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[int, int]]:
+            return []
 
-        return inclusion_vols
+        def _build_voids(
+            dom: BoxDomain3D, scale_factor: float
+        ) -> List[Tuple[int, int]]:
+            return self._build_nurbs_body_solids(
+                void_list,
+                dom,
+                scale_factor,
+                mirror_across_symmetric=mirror_across_symmetric,
+            )
+
+        return self._run_meshing_pipeline(
+            domain=domain,
+            build_inclusion_solids=_build_empty,
+            avg_inclusion_radius=None,
+            mesh_size_factor=mesh_size_factor,
+            visualize_gui=visualize_gui,
+            check_periodicity=check_periodicity,
+            surface_groups=surface_groups,
+            composite_surface_groups=composite_surface_groups,
+            anchor_node_groups=anchor_node_groups,
+            interface_group=False,
+            uniform_mesh=uniform_mesh,
+            inclusion_mesh_size=void_mesh_size,
+            inclusion_mesh_size_name="void_mesh_size",
+            matrix_mesh_size=matrix_mesh_size,
+            boundary_mesh_size=boundary_mesh_size,
+            interface_refinement_distance=interface_refinement_distance,
+            boundary_refinement_distance=boundary_refinement_distance,
+            inclusion_group_name="Voids",
+            verbose=verbose,
+            build_void_solids=_build_voids if void_list else None,
+            avg_void_radius=avg_void_radius,
+            void_surface_group=void_surface_group,
+            void_mesh_size=void_mesh_size,
+            prune_floating_islands=prune_floating_islands,
+        )
+
+
+def _is_interphase_group_name(name: str) -> bool:
+    return name == "Interphase" or name.startswith("Interphase_")
+
+
+def _is_ply_fiber_group_name(name: str) -> bool:
+    return name.startswith("Ply_") and name.endswith("_Fibers")
+
+
+def _is_cohesive_group_name(name: str) -> bool:
+    return name.startswith("Cohesive_")
+
+
+def _is_zero_thickness_wedge6_entity(
+    vtag: int,
+    ntags_sorted: np.ndarray,
+    coords_sorted: np.ndarray,
+    zero_thick_tol: float,
+) -> bool:
+    """Return True iff dim-3 entity ``vtag`` contains only zero-thickness ``wedge6`` elements."""
+    elem_types, _, elem_nodes_list = gmsh.model.mesh.getElements(3, int(vtag))
+    found_wedge = False
+    for etype, enodes in zip(elem_types, elem_nodes_list):
+        if len(enodes) == 0:
+            continue
+        if int(etype) != 6:
+            return False
+        found_wedge = True
+        raw = np.asarray(enodes, dtype=np.int64).reshape(-1, 6)
+        mapped = np.searchsorted(ntags_sorted, raw)
+        for k in range(3):
+            diff = coords_sorted[mapped[:, k]] - coords_sorted[mapped[:, k + 3]]
+            if float(np.max(np.linalg.norm(diff, axis=1))) > zero_thick_tol:
+                return False
+    return found_wedge
 
 
 def verify_3d_volume_mesh(
     msh_path: str,
-    domain: Optional[BoxDomain3D] = None,
+    domain: Optional[Union[BoxDomain3D, PrismDomain3D]] = None,
     *,
     inclusion_group_name: Optional[str] = None,
     check_periodicity: Optional[bool] = None,
     periodicity_tol: Optional[float] = None,
     volume_tol_rel: float = 1e-2,
+    has_voids: Optional[bool] = None,
+    expected_void_volume: Optional[float] = None,
+    phase_groups: Optional[Sequence[str]] = None,
+    cohesive_group_names: Optional[Sequence[str]] = None,
 ) -> Mesh3DQualityReport:
     """Independently reload a ``.msh`` file and verify 3D quality, conformance, and periodicity.
 
-    Parameters
-    ----------
-    msh_path : str
-        Path to a Gmsh ``.msh`` volume mesh file.
-    domain : Optional[BoxDomain3D], optional
-        Box domain used to validate volume conservation, exterior boundary faces,
-        and periodic face-node correspondence.
-    inclusion_group_name : Optional[str], optional
-        Name of the 3D inclusion physical group. If ``None``, auto-detects
-        ``"Fibers"``, ``"Particles"``, or any non-``"Matrix"`` dim=3 physical group.
-    check_periodicity : Optional[bool], optional
-        Whether to run geometric periodic node-correspondence checks across
-        periodic axes of ``domain``. Defaults to ``True`` when ``domain`` has
-        any periodic axis, else ``False``.
-    periodicity_tol : Optional[float], optional
-        Maximum allowed periodic node discrepancy. Defaults to
-        ``max(extent * 1e-5, 1e-12)``.
-    volume_tol_rel : float, optional
-        Maximum allowed relative total-volume discrepancy against
-        ``domain.volume``. Default is ``1e-2``.
-
-    Returns
-    -------
-    Mesh3DQualityReport
-        Frozen diagnostic report with ``passed`` summarizing all invariants.
+    Supports single-inclusion, multi-phase hybrid, coated/interphase, laminated,
+    and porous RVEs with subtracted 3D void cavities across both
+    :class:`BoxDomain3D` and extruded :class:`PrismDomain3D` domains.
     """
     _check_gmsh()
     path = Path(msh_path)
     if not path.is_file():
         raise FileNotFoundError(f"Mesh file does not exist: {msh_path}")
-    if domain is not None:
-        _validate_domain(domain)
+    if domain is not None and not isinstance(domain, (BoxDomain3D, PrismDomain3D)):
+        raise ValueError(
+            f"domain must be a BoxDomain3D or PrismDomain3D instance, got {type(domain).__name__}."
+        )
     vol_tol = _validate_positive_finite(volume_tol_rel, "volume_tol_rel")
     assert vol_tol is not None
     per_tol_opt = _validate_positive_finite(periodicity_tol, "periodicity_tol")
+    if expected_void_volume is not None:
+        if isinstance(expected_void_volume, bool) or not math.isfinite(float(expected_void_volume)) or float(expected_void_volume) < 0.0:
+            raise ValueError(
+                f"expected_void_volume must be a non-negative finite number, got {expected_void_volume!r}."
+            )
 
     do_check_periodicity = (
         bool(check_periodicity)
@@ -2161,43 +3100,115 @@ def verify_3d_volume_mesh(
             ent_tags = gmsh.model.getEntitiesForPhysicalGroup(3, tag)
             vol_group_entities.setdefault(name, set()).update(int(e) for e in ent_tags)
 
-        matrix_entities: Set[int] = vol_group_entities.get("Matrix", set())
-
-        resolved_inc_name = inclusion_group_name
-        if resolved_inc_name is None:
-            if "Fibers" in vol_group_entities:
-                resolved_inc_name = "Fibers"
-            elif "Particles" in vol_group_entities:
-                resolved_inc_name = "Particles"
-            else:
-                other_names = [n for n in vol_group_entities if n != "Matrix"]
-                resolved_inc_name = other_names[0] if other_names else None
-
-        inclusion_entities: Set[int] = (
-            vol_group_entities.get(resolved_inc_name, set())
-            if resolved_inc_name is not None
+        # Separate cohesive dim-3 groups from bulk dim-3 groups (prefix, explicit, or zero-thickness wedge6)
+        explicit_coh_set: Set[str] = (
+            {str(g) for g in cohesive_group_names}
+            if cohesive_group_names is not None
             else set()
         )
+        mesh_extent = (
+            max(
+                float(
+                    np.linalg.norm(
+                        np.max(coords_sorted, axis=0) - np.min(coords_sorted, axis=0)
+                    )
+                ),
+                1e-12,
+            )
+            if num_nodes > 0
+            else 1.0
+        )
+        zt_tol = 1e-12 * mesh_extent
 
-        # Extract 3D elements across ALL dim=3 entities, tracking unassigned elements
-        mat_tet_chunks: List[np.ndarray] = []
-        inc_tet_chunks: List[np.ndarray] = []
+        detected_cohesive_groups: List[str] = []
+        for g in sorted(vol_group_entities.keys()):
+            ents = vol_group_entities[g]
+            if (
+                _is_cohesive_group_name(g)
+                or g in explicit_coh_set
+                or (
+                    bool(ents)
+                    and all(
+                        _is_zero_thickness_wedge6_entity(
+                            et, ntags_sorted, coords_sorted, zt_tol
+                        )
+                        for et in ents
+                    )
+                )
+            ):
+                detected_cohesive_groups.append(g)
+
+        detected_cohesive_set = set(detected_cohesive_groups)
+        cohesive_entities: Set[int] = set()
+        for cg in detected_cohesive_groups:
+            cohesive_entities.update(vol_group_entities[cg])
+
+        bulk_candidate_names = [
+            g for g in vol_group_entities if g not in detected_cohesive_set
+        ]
+
+        # Determine recognized bulk phase groups
+        recognized_bulk_names: Set[str] = set()
+        if phase_groups is not None:
+            recognized_bulk_names.add("Matrix")
+            recognized_bulk_names.update(str(g) for g in phase_groups)
+            if inclusion_group_name is not None:
+                recognized_bulk_names.add(inclusion_group_name)
+        elif inclusion_group_name is not None:
+            recognized_bulk_names.add("Matrix")
+            recognized_bulk_names.add(inclusion_group_name)
+            for g in bulk_candidate_names:
+                if _is_interphase_group_name(g) or g == "Interply":
+                    recognized_bulk_names.add(g)
+        else:
+            has_known_inclusion = False
+            for g in bulk_candidate_names:
+                if (
+                    g in ("Matrix", "Fibers", "Particles", "Interply")
+                    or _is_interphase_group_name(g)
+                    or _is_ply_fiber_group_name(g)
+                ):
+                    recognized_bulk_names.add(g)
+                    if g in ("Fibers", "Particles") or _is_ply_fiber_group_name(g):
+                        has_known_inclusion = True
+            if not has_known_inclusion:
+                other_names = [
+                    g
+                    for g in bulk_candidate_names
+                    if g not in recognized_bulk_names
+                ]
+                if other_names:
+                    recognized_bulk_names.add(other_names[0])
+
+        # Build entity -> list of recognized bulk group names
+        entity_to_bulk_groups: Dict[int, List[str]] = {}
+        for gname in sorted(recognized_bulk_names):
+            for etag in vol_group_entities.get(gname, set()):
+                entity_to_bulk_groups.setdefault(etag, []).append(gname)
+
+        phase_tet_chunks: Dict[str, List[np.ndarray]] = {}
         unassigned_3d_elements = 0
+        cohesive_element_count = 0
 
         for _, vtag in gmsh.model.getEntities(3):
             ivtag = int(vtag)
-            in_mat = ivtag in matrix_entities
-            in_inc = ivtag in inclusion_entities
             elem_types, elem_tags_list, elem_nodes_list = gmsh.model.mesh.getElements(
                 3, ivtag
             )
+            if ivtag in cohesive_entities and ivtag not in entity_to_bulk_groups:
+                for etags in elem_tags_list:
+                    cohesive_element_count += int(len(etags))
+                continue
+
+            assigned_groups = entity_to_bulk_groups.get(ivtag, [])
             for etype, etags, enodes in zip(
                 elem_types, elem_tags_list, elem_nodes_list
             ):
                 count = int(len(etags))
                 if count == 0:
                     continue
-                if not in_mat and not in_inc:
+                if len(assigned_groups) != 1:
+                    # Unassigned or ambiguously assigned to >1 bulk physical group
                     unassigned_3d_elements += count
                     continue
                 if int(etype) != 4:
@@ -2205,35 +3216,31 @@ def verify_3d_volume_mesh(
                     continue
                 raw = np.asarray(enodes, dtype=np.int64).reshape(-1, 4)
                 mapped = np.searchsorted(ntags_sorted, raw)
-                if in_mat and in_inc:
-                    # Ambiguous overlapping volume assignment
-                    unassigned_3d_elements += count
-                elif in_mat:
-                    mat_tet_chunks.append(mapped)
-                else:
-                    inc_tet_chunks.append(mapped)
+                phase_tet_chunks.setdefault(assigned_groups[0], []).append(mapped)
 
-        mat_tets = (
-            np.vstack(mat_tet_chunks)
-            if mat_tet_chunks
-            else np.empty((0, 4), dtype=np.int64)
-        )
-        inc_tets = (
-            np.vstack(inc_tet_chunks)
-            if inc_tet_chunks
-            else np.empty((0, 4), dtype=np.int64)
-        )
+        phase_tets: Dict[str, np.ndarray] = {
+            gname: np.vstack(chunks)
+            for gname, chunks in phase_tet_chunks.items()
+            if chunks
+        }
     finally:
         if gmsh.isInitialized():
             gmsh.finalize()
 
-    num_mat = int(len(mat_tets))
-    num_inc = int(len(inc_tets))
-    num_elements = num_mat + num_inc
+    phase_volumes: Dict[str, float] = {}
+    phase_elem_counts: Dict[str, int] = {}
+    vol_chunks: List[np.ndarray] = []
 
-    mat_vols = _signed_tet_volumes(coords_sorted, mat_tets)
-    inc_vols = _signed_tet_volumes(coords_sorted, inc_tets)
-    all_vols = np.concatenate((mat_vols, inc_vols)) if num_elements > 0 else np.empty((0,), dtype=np.float64)
+    for gname in sorted(phase_tets.keys()):
+        tets_g = phase_tets[gname]
+        vols_g = _signed_tet_volumes(coords_sorted, tets_g)
+        phase_volumes[gname] = float(np.sum(vols_g))
+        phase_elem_counts[gname] = int(len(tets_g))
+        if len(vols_g) > 0:
+            vol_chunks.append(vols_g)
+
+    all_vols = np.concatenate(vol_chunks) if vol_chunks else np.empty((0,), dtype=np.float64)
+    num_elements = int(sum(phase_elem_counts.values()))
 
     if num_elements > 0:
         min_vol = float(np.min(all_vols))
@@ -2244,73 +3251,141 @@ def verify_3d_volume_mesh(
         max_vol = 0.0
         inverted_count = 0
 
-    matrix_volume = float(np.sum(mat_vols))
-    inclusion_volume = float(np.sum(inc_vols))
-    total_volume = matrix_volume + inclusion_volume
+    matrix_volume = phase_volumes.get("Matrix", 0.0)
+    num_mat = phase_elem_counts.get("Matrix", 0)
+
+    interphase_layer_volumes = tuple(
+        (g, phase_volumes[g])
+        for g in sorted(phase_volumes.keys())
+        if _is_interphase_group_name(g)
+    )
+    interphase_volume = float(sum(v for _, v in interphase_layer_volumes))
+    num_interphase_elements = int(
+        sum(phase_elem_counts[g] for g, _ in interphase_layer_volumes)
+    )
+
+    if inclusion_group_name is not None:
+        inc_group_list = [inclusion_group_name]
+    else:
+        inc_group_list = [
+            g
+            for g in sorted(phase_volumes.keys())
+            if g != "Matrix" and g != "Interply" and not _is_interphase_group_name(g)
+        ]
+
+    inclusion_volume = float(sum(phase_volumes.get(g, 0.0) for g in inc_group_list))
+    num_inc = int(sum(phase_elem_counts.get(g, 0) for g in inc_group_list))
+    total_volume = float(sum(phase_volumes.values()))
     vf = inclusion_volume / total_volume if total_volume > 0.0 else 0.0
 
-    # Topological conformal shared interface verification
-    mat_bnd, mat_non_manifold = _extract_material_boundary_faces(mat_tets)
-    inc_bnd, inc_non_manifold = _extract_material_boundary_faces(inc_tets)
-    non_manifold_total = mat_non_manifold + inc_non_manifold
+    # Multi-phase topological conformal shared interface verification
+    non_manifold_total = 0
+    phase_bnd_list: List[np.ndarray] = []
+    for gname in sorted(phase_tets.keys()):
+        bnd_g, nm_g = _extract_material_boundary_faces(phase_tets[gname])
+        non_manifold_total += nm_g
+        if bnd_g.shape[0] > 0:
+            phase_bnd_list.append(bnd_g)
 
-    mat_view = _rows_to_view(mat_bnd)
-    inc_view = _rows_to_view(inc_bnd)
-
-    if mat_bnd.shape[0] > 0 and inc_bnd.shape[0] > 0:
-        shared_mask_m = np.isin(mat_view, inc_view)
-        shared_mask_i = np.isin(inc_view, mat_view)
-        shared_interface_face_count = int(np.sum(shared_mask_m))
-        ext_m = mat_bnd[~shared_mask_m]
-        ext_i = inc_bnd[~shared_mask_i]
-        exterior_faces = (
-            np.vstack((ext_m, ext_i))
-            if (ext_m.shape[0] > 0 and ext_i.shape[0] > 0)
-            else (ext_m if ext_m.shape[0] > 0 else ext_i)
-        )
+    if len(phase_bnd_list) >= 2:
+        all_bnd = np.vstack(phase_bnd_list)
+        uniq_bnd, bnd_counts = np.unique(all_bnd, axis=0, return_counts=True)
+        shared_interface_face_count = int(np.sum(bnd_counts == 2))
+        non_manifold_total += int(np.sum(bnd_counts > 2))
+        exterior_faces = uniq_bnd[bnd_counts == 1]
+    elif len(phase_bnd_list) == 1:
+        shared_interface_face_count = 0
+        exterior_faces = phase_bnd_list[0]
     else:
         shared_interface_face_count = 0
-        exterior_faces = mat_bnd if mat_bnd.shape[0] > 0 else inc_bnd
+        exterior_faces = np.empty((0, 3), dtype=np.int64)
 
     extent = float(np.linalg.norm(domain.dims)) if domain is not None else 0.0
 
+    has_void_pg = any(dim == 2 and name == "VoidSurface" for dim, name in physical_groups)
+    if has_voids is not None:
+        eff_has_voids = bool(has_voids)
+    else:
+        eff_has_voids = bool(
+            has_void_pg
+            or expected_void_volume is not None
+            or (domain is not None and total_volume < domain.volume * (1.0 - 5e-4))
+        )
+
+    # Check closed 2-manifold boundary topology on exterior_faces (every undirected edge count == 2)
+    bad_boundary_edge_count = 0
+    if exterior_faces.shape[0] > 0:
+        ext_edges = np.vstack(
+            (
+                exterior_faces[:, [0, 1]],
+                exterior_faces[:, [1, 2]],
+                exterior_faces[:, [2, 0]],
+            )
+        )
+        ext_edges = np.sort(ext_edges, axis=1)
+        _, edge_counts = np.unique(ext_edges, axis=0, return_counts=True)
+        bad_boundary_edge_count = int(np.sum(edge_counts != 2))
+
+    void_surface_face_count = 0
     if domain is not None and exterior_faces.shape[0] > 0:
         ext_tol = max(extent * 1e-4, 1e-12)
         p0 = coords_sorted[exterior_faces[:, 0]]
         p1 = coords_sorted[exterior_faces[:, 1]]
         p2 = coords_sorted[exterior_faces[:, 2]]
         on_box = np.zeros(exterior_faces.shape[0], dtype=bool)
-        for axis in range(3):
-            lo = float(domain.origin[axis])
-            hi = float(domain.max_corner[axis])
-            on_box |= (
-                (np.abs(p0[:, axis] - lo) <= ext_tol)
-                & (np.abs(p1[:, axis] - lo) <= ext_tol)
-                & (np.abs(p2[:, axis] - lo) <= ext_tol)
-            )
-            on_box |= (
-                (np.abs(p0[:, axis] - hi) <= ext_tol)
-                & (np.abs(p1[:, axis] - hi) <= ext_tol)
-                & (np.abs(p2[:, axis] - hi) <= ext_tol)
-            )
-        non_conformal_internal_face_count = int(np.sum(~on_box)) + non_manifold_total
-    else:
-        non_conformal_internal_face_count = non_manifold_total
+        for face in domain.boundaries:
+            d0 = np.abs(face.get_signed_distance(p0))
+            d1 = np.abs(face.get_signed_distance(p1))
+            d2 = np.abs(face.get_signed_distance(p2))
+            on_box |= (d0 <= ext_tol) & (d1 <= ext_tol) & (d2 <= ext_tol)
 
-    if num_inc > 0:
+        off_box_count = int(np.sum(~on_box))
+        if eff_has_voids:
+            void_surface_face_count = off_box_count
+            non_conformal_internal_face_count = non_manifold_total + bad_boundary_edge_count
+        else:
+            non_conformal_internal_face_count = (
+                off_box_count + non_manifold_total + bad_boundary_edge_count
+            )
+    else:
+        on_box = np.ones(exterior_faces.shape[0], dtype=bool)
+        non_conformal_internal_face_count = non_manifold_total + bad_boundary_edge_count
+
+    num_nonempty_phases = len(phase_tets)
+    if num_nonempty_phases >= 2:
         conformal_interface = bool(
-            shared_interface_face_count > 0 and non_conformal_internal_face_count == 0
+            (shared_interface_face_count > 0 or eff_has_voids)
+            and non_conformal_internal_face_count == 0
         )
     else:
         conformal_interface = bool(non_conformal_internal_face_count == 0)
 
-    # Volume conservation
-    if domain is not None:
-        vol_ok = bool(abs(total_volume - domain.volume) / domain.volume <= vol_tol)
+    # Volume conservation & effective phase fractions
+    if domain is not None and domain.volume > 0.0:
+        dom_vol = float(domain.volume)
+        void_volume = max(0.0, dom_vol - total_volume) if eff_has_voids else 0.0
+        void_vf = void_volume / dom_vol
+        eff_inc_vf = inclusion_volume / dom_vol
+        eff_mat_vf = matrix_volume / dom_vol
+        inter_vf = interphase_volume / dom_vol
+        if expected_void_volume is not None:
+            vol_ok = bool(
+                abs((total_volume + float(expected_void_volume)) - dom_vol) / dom_vol
+                <= vol_tol
+            )
+        elif eff_has_voids:
+            vol_ok = bool(0.0 < total_volume <= dom_vol * (1.0 + vol_tol))
+        else:
+            vol_ok = bool(abs(total_volume - dom_vol) / dom_vol <= vol_tol)
     else:
+        void_volume = 0.0
+        void_vf = 0.0
+        eff_inc_vf = vf
+        eff_mat_vf = matrix_volume / total_volume if total_volume > 0.0 else 0.0
+        inter_vf = interphase_volume / total_volume if total_volume > 0.0 else 0.0
         vol_ok = True
 
-    # Geometric periodic face-node verification (works even when surface_groups=False)
+    # Geometric periodic face-node & perforated face-area verification
     periodic_max_discrepancies: Dict[str, float] = {}
     if do_check_periodicity and domain is not None:
         periodicity_checked = True
@@ -2321,32 +3396,96 @@ def verify_3d_volume_mesh(
         if exterior_faces.shape[0] > 0:
             ext_node_indices = np.unique(exterior_faces.ravel())
             ext_coords = coords_sorted[ext_node_indices]
+            fp0 = coords_sorted[exterior_faces[:, 0]]
+            fp1 = coords_sorted[exterior_faces[:, 1]]
+            fp2 = coords_sorted[exterior_faces[:, 2]]
+            face_areas = 0.5 * np.linalg.norm(np.cross(fp1 - fp0, fp2 - fp0), axis=1)
         else:
             ext_coords = np.empty((0, 3), dtype=np.float64)
+            fp0 = fp1 = fp2 = np.empty((0, 3), dtype=np.float64)
+            face_areas = np.empty((0,), dtype=np.float64)
 
-        for axis in range(3):
-            if not domain.periodic_axes[axis]:
-                continue
-            axis_name = _AXIS_NAMES[axis]
-            prim_pts = ext_coords[
-                np.abs(ext_coords[:, axis] - float(domain.origin[axis])) <= face_tol
-            ]
-            sec_pts = ext_coords[
-                np.abs(ext_coords[:, axis] - float(domain.max_corner[axis])) <= face_tol
-            ]
-            if len(prim_pts) == 0 or len(sec_pts) == 0:
-                periodic_max_discrepancies[axis_name] = math.inf
+        def _check_face_pair(
+            pair_name: str,
+            f_min,
+            f_max,
+            shift_vec: np.ndarray,
+        ) -> None:
+            nonlocal periodicity_passed
+            if len(ext_coords) == 0:
+                periodic_max_discrepancies[pair_name] = math.inf
                 periodicity_passed = False
-                continue
+                return
 
-            shift_vec = np.zeros(3, dtype=np.float64)
-            shift_vec[axis] = float(domain.dims[axis])
+            d_min_pts = np.abs(f_min.get_signed_distance(ext_coords))
+            d_max_pts = np.abs(f_max.get_signed_distance(ext_coords))
+            prim_pts = ext_coords[d_min_pts <= face_tol]
+            sec_pts = ext_coords[d_max_pts <= face_tol]
+            if len(prim_pts) == 0 or len(sec_pts) == 0:
+                periodic_max_discrepancies[pair_name] = math.inf
+                periodicity_passed = False
+                return
+
             d_fwd, _ = KDTree(sec_pts).query(prim_pts + shift_vec, k=1)
             d_bwd, _ = KDTree(prim_pts).query(sec_pts - shift_vec, k=1)
             max_disc = max(float(np.max(d_fwd)), float(np.max(d_bwd)))
-            periodic_max_discrepancies[axis_name] = max_disc
+            periodic_max_discrepancies[pair_name] = max_disc
             if len(prim_pts) != len(sec_pts) or max_disc > per_tol:
                 periodicity_passed = False
+                return
+
+            # Also verify perforated solid face areas match across periodic pair
+            if len(face_areas) > 0:
+                on_fmin = (
+                    (np.abs(f_min.get_signed_distance(fp0)) <= face_tol)
+                    & (np.abs(f_min.get_signed_distance(fp1)) <= face_tol)
+                    & (np.abs(f_min.get_signed_distance(fp2)) <= face_tol)
+                )
+                on_fmax = (
+                    (np.abs(f_max.get_signed_distance(fp0)) <= face_tol)
+                    & (np.abs(f_max.get_signed_distance(fp1)) <= face_tol)
+                    & (np.abs(f_max.get_signed_distance(fp2)) <= face_tol)
+                )
+                area_min = float(np.sum(face_areas[on_fmin]))
+                area_max = float(np.sum(face_areas[on_fmax]))
+                ref_area = max(area_min, area_max, 1e-12 * extent * extent)
+                if abs(area_min - area_max) > 2e-3 * ref_area:
+                    periodicity_passed = False
+
+        if isinstance(domain, BoxDomain3D):
+            for axis in range(3):
+                if not domain.periodic_axes[axis]:
+                    continue
+                axis_name = _AXIS_NAMES[axis]
+                f_min = domain.boundaries[2 * axis]
+                f_max = domain.boundaries[2 * axis + 1]
+                shift_vec = np.zeros(3, dtype=np.float64)
+                shift_vec[axis] = float(domain.dims[axis])
+                _check_face_pair(axis_name, f_min, f_max, shift_vec)
+        else:
+            for b in domain.boundaries_2d:
+                if (
+                    b.type is BoundaryType.PERIODIC
+                    and b.pair is not None
+                    and b.index < b.pair.index
+                ):
+                    f_min = domain.face_map[f"side_{b.index}"]
+                    f_max = domain.face_map[f"side_{b.pair.index}"]
+                    pvec2 = b.get_periodic_vector()
+                    if pvec2 is not None:
+                        shift_vec = np.array(
+                            [float(pvec2[0]), float(pvec2[1]), 0.0], dtype=np.float64
+                        )
+                        _check_face_pair(f"edge_{b.index}", f_min, f_max, shift_vec)
+            if domain.periodic_z:
+                f_bot = domain.face_map["bottom"]
+                f_top = domain.face_map["top"]
+                _check_face_pair(
+                    "z",
+                    f_bot,
+                    f_top,
+                    np.array([0.0, 0.0, float(domain.thickness)], dtype=np.float64),
+                )
     else:
         periodicity_checked = False
         periodicity_passed = True
@@ -2380,4 +3519,16 @@ def verify_3d_volume_mesh(
         periodicity_checked=periodicity_checked,
         periodicity_passed=periodicity_passed,
         periodic_max_discrepancies=periodic_max_discrepancies,
+        void_volume=void_volume,
+        void_volume_fraction=void_vf,
+        effective_inclusion_vf=eff_inc_vf,
+        effective_matrix_vf=eff_mat_vf,
+        void_surface_face_count=void_surface_face_count,
+        interphase_volume=interphase_volume,
+        interphase_volume_fraction=inter_vf,
+        interphase_layer_volumes=interphase_layer_volumes,
+        num_interphase_elements=num_interphase_elements,
+        phase_volumes=phase_volumes,
+        cohesive_element_count=cohesive_element_count,
+        cohesive_groups=tuple(detected_cohesive_groups),
     )

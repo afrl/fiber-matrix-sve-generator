@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+hdf5 = [
+    "h5py",
+]
 docs = [
     "mkdocs",
     "mkdocs-material",

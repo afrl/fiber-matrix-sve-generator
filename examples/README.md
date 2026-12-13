@@ -47,6 +47,8 @@ LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/deformable_cylinders_bend
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/continuous_cylinders_3d.py
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_periodic_3d.py
 LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/nurbs_particles_mixed_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/voids_in_cylinders_periodic_3d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/voids_in_nurbs_coalesced_3d.py
 ```
 
 To regenerate all 8 3D gallery figures and relaxation GIFs displayed in the root

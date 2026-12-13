@@ -24,6 +24,7 @@ from fiber_matrix.generation.nurbs_collision import (
 )
 from fiber_matrix.models.boundary import BoundaryType
 from fiber_matrix.models.boundary_3d import BoxDomain3D
+from fiber_matrix.models.coating import CoatingSpec, offset_closed_nurbs_shape
 from fiber_matrix.models.nurbs import ClosedNURBSShape
 from fiber_matrix.models.nurbs_generator import (
     ParticleShapeDescriptor,
@@ -120,6 +121,9 @@ class RigidNURBSPackingSolver3D:
         theta_max: float = 0.15,
         solver_grid: Tuple[int, int] = ClosedNURBSShape.DEFAULT_SOLVER_GRID,
         tol: Optional[float] = None,
+        *,
+        enforce_finite_walls: bool = True,
+        enforce_symmetric_walls: bool = True,
     ) -> None:
         if min_spacing_ratio < 0.0:
             raise ValueError(f"min_spacing_ratio must be >= 0, got {min_spacing_ratio}.")
@@ -136,6 +140,8 @@ class RigidNURBSPackingSolver3D:
         self.theta_max: float = float(theta_max)
         self.solver_grid: Tuple[int, int] = (int(solver_grid[0]), int(solver_grid[1]))
         self.tol: Optional[float] = None if tol is None else float(tol)
+        self.enforce_finite_walls: bool = bool(enforce_finite_walls)
+        self.enforce_symmetric_walls: bool = bool(enforce_symmetric_walls)
 
     def solve(
         self,
@@ -248,6 +254,18 @@ class RigidNURBSPackingSolver3D:
                 for face in domain.boundaries:
                     if face.type is BoundaryType.PERIODIC:
                         continue
+                    if face.type is BoundaryType.FINITE and not self.enforce_finite_walls:
+                        d = float(face.get_signed_distance(cent_i))
+                        if d < 0.0:
+                            any_deep = True
+                            stage0_disp[i] += 0.65 * (-d) * face.inward_normal
+                        continue
+                    if face.type is BoundaryType.SYMMETRIC and not self.enforce_symmetric_walls:
+                        d = float(face.get_signed_distance(cent_i))
+                        if d < 0.0:
+                            any_deep = True
+                            stage0_disp[i] += 0.65 * (-d) * face.inward_normal
+                        continue
                     target = (
                         (self.wall_clearance if face.type is BoundaryType.FINITE else 0.5 * gap)
                         + 0.75 * r_mins[i]
@@ -270,6 +288,16 @@ class RigidNURBSPackingSolver3D:
                 if dp_len > 0.0:
                     p.translate(dp)
                     p.position = domain.wrap_point(p.position)
+                    if not self.enforce_finite_walls or not self.enforce_symmetric_walls:
+                        for face in domain.boundaries:
+                            if face.type is BoundaryType.FINITE and not self.enforce_finite_walls:
+                                sd = float(face.get_signed_distance(p.position))
+                                if sd < 0.0:
+                                    p.position = p.position + (-sd) * face.inward_normal
+                            elif face.type is BoundaryType.SYMMETRIC and not self.enforce_symmetric_walls:
+                                sd = float(face.get_signed_distance(p.position))
+                                if sd < 0.0:
+                                    p.position = p.position + (-sd) * face.inward_normal
                     total_translation += dp_len
 
         # ------------------------------------------------------------------
@@ -476,18 +504,24 @@ class RigidNURBSPackingSolver3D:
                 rg2_i = float(rg2_arr[i])
 
                 wall_contacts = detect_boundary_contacts(
-                    p_i, m_i, domain, min_gap=gap, wall_clearance=self.wall_clearance
+                    p_i,
+                    m_i,
+                    domain,
+                    min_gap=gap,
+                    wall_clearance=self.wall_clearance,
+                    enforce_finite_walls=self.enforce_finite_walls,
+                    enforce_symmetric_walls=self.enforce_symmetric_walls,
                 )
                 if not wall_contacts:
                     continue
 
                 # Group wall contacts by face normal so opposite walls don't dilute each other
-                face_groups: Dict[Tuple[int, int, int], List[ContactPoint]] = {}
+                face_groups: Dict[Tuple[float, float, float], List[ContactPoint]] = {}
                 for cp in wall_contacts:
                     key = (
-                        int(round(float(cp.normal_on_a[0]))),
-                        int(round(float(cp.normal_on_a[1]))),
-                        int(round(float(cp.normal_on_a[2]))),
+                        round(float(cp.normal_on_a[0]), 3),
+                        round(float(cp.normal_on_a[1]), 3),
+                        round(float(cp.normal_on_a[2]), 3),
                     )
                     face_groups.setdefault(key, []).append(cp)
 
@@ -562,6 +596,16 @@ class RigidNURBSPackingSolver3D:
                 if dp_len > 0.0:
                     p.translate(dp)
                     p.position = domain.wrap_point(p.position)
+                    if not self.enforce_finite_walls or not self.enforce_symmetric_walls:
+                        for face in domain.boundaries:
+                            if face.type is BoundaryType.FINITE and not self.enforce_finite_walls:
+                                sd = float(face.get_signed_distance(p.position))
+                                if sd < 0.0:
+                                    p.position = p.position + (-sd) * face.inward_normal
+                            elif face.type is BoundaryType.SYMMETRIC and not self.enforce_symmetric_walls:
+                                sd = float(face.get_signed_distance(p.position))
+                                if sd < 0.0:
+                                    p.position = p.position + (-sd) * face.inward_normal
                     total_translation += dp_len
 
                 if w_len > 0.0:
@@ -589,6 +633,16 @@ class RigidNURBSPackingRVE3D:
     def __init__(self) -> None:
         self.domain: Optional[BoxDomain3D] = None
         self.particles: List[RigidNURBSParticle3D] = []
+        self.voids: List[Any] = []
+        self.coating: Optional[CoatingSpec] = None
+
+    def set_coating(self, coating: Optional[CoatingSpec]) -> None:
+        """Attach or clear a :class:`CoatingSpec` on this particle RVE."""
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        self.coating = coating
 
     def initialize_box_rve(
         self,
@@ -609,10 +663,16 @@ class RigidNURBSPackingRVE3D:
         initial_positions: Optional[Sequence[Union[Sequence[float], np.ndarray]]] = None,
         initial_quaternions: Optional[Sequence[Union[Sequence[float], np.ndarray]]] = None,
         seed: Optional[int] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> None:
         """Initialize a 3D box RVE populated with distinct irregular closed NURBS particles."""
         if isinstance(num_particles, bool) or num_particles < 1:
             raise ValueError(f"num_particles must be >= 1, got {num_particles}.")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         if seed is not None:
             rng = np.random.default_rng(int(seed))
@@ -712,6 +772,8 @@ class RigidNURBSPackingRVE3D:
             )
             for i in range(num_particles)
         ]
+        self.voids = []
+        self.coating = coating
 
     def solve(
         self,
@@ -724,10 +786,17 @@ class RigidNURBSPackingRVE3D:
         solver_grid: Tuple[int, int] = ClosedNURBSShape.DEFAULT_SOLVER_GRID,
         tol: Optional[float] = None,
         iteration_callback: Optional[Callable[[int, float, float], None]] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> NURBSPackingResult:
         """Solve the initialized 3D rigid NURBS packing problem."""
         if self.domain is None or len(self.particles) == 0:
             raise ValueError("RVE must be initialized via initialize_box_rve() before solve().")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        eff_coating = coating if coating is not None else self.coating
 
         solver = RigidNURBSPackingSolver3D(
             min_spacing_ratio=min_spacing_ratio,
@@ -739,11 +808,66 @@ class RigidNURBSPackingRVE3D:
             solver_grid=solver_grid,
             tol=tol,
         )
+
+        if eff_coating is not None and not eff_coating.allow_coating_merge:
+            # Enforce strict non-overlap on the outermost normal-offset coating shells
+            coated_particles = [
+                RigidNURBSParticle3D(
+                    index=p.index,
+                    shape=offset_closed_nurbs_shape(p.shape, eff_coating.total_thickness),
+                    position=p.position.copy(),
+                    quaternion=p.quaternion.copy(),
+                )
+                for p in self.particles
+            ]
+            coated_res = solver.solve(
+                coated_particles,
+                self.domain,
+                iteration_callback=iteration_callback,
+            )
+            for p_core, p_coat in zip(self.particles, coated_particles):
+                p_core.position = p_coat.position.copy()
+                p_core.quaternion = p_coat.quaternion.copy()
+
+            core_vol = float(
+                sum(p.shape.compute_shape_metrics().volume for p in self.particles)
+            )
+            return NURBSPackingResult(
+                converged=coated_res.converged,
+                iterations=coated_res.iterations,
+                max_penetration=coated_res.max_penetration,
+                max_boundary_violation=coated_res.max_boundary_violation,
+                volume_fraction=core_vol / self.domain.volume,
+                total_translation=coated_res.total_translation,
+                total_rotation_rad=coated_res.total_rotation_rad,
+                particles=list(self.particles),
+            )
+
         return solver.solve(
             self.particles,
             self.domain,
             iteration_callback=iteration_callback,
         )
+
+    def insert_voids(
+        self,
+        num_voids: int,
+        void_vf: Optional[float] = 0.05,
+        **kwargs: Any,
+    ) -> Any:
+        """Insert 3D closed-NURBS voids into the initialized RVE (overlapping particles freely)."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before insert_voids().")
+        from fiber_matrix.generation.void_insertion_3d import insert_voids_in_domain
+
+        result = insert_voids_in_domain(
+            domain=self.domain,
+            num_voids=num_voids,
+            void_vf=void_vf,
+            **kwargs,
+        )
+        self.voids = list(result.voids)
+        return result
 
     def create_mesh(
         self,
@@ -755,6 +879,10 @@ class RigidNURBSPackingRVE3D:
             raise ValueError("Call initialize_box_rve() before create_mesh().")
         from fiber_matrix.meshing.gmsh_mesher_3d_packing import RigidNURBSMesher3D
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
+        if "coating" not in kwargs and self.coating is not None:
+            kwargs["coating"] = self.coating
         return RigidNURBSMesher3D(mesh_name).create_mesh(
             self.particles, self.domain, **kwargs
         )
@@ -765,6 +893,8 @@ class RigidNURBSPackingRVE3D:
             raise ValueError("Call initialize_box_rve() before draw().")
         from fiber_matrix.visualization.plotting_3d import draw_nurbs_particles_3d
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
         return draw_nurbs_particles_3d(self.particles, self.domain, **kwargs)
 
     def animate(
@@ -795,6 +925,8 @@ class RigidNURBSPackingRVE3D:
             raise ValueError("Call initialize_box_rve() before create_viewer().")
         from fiber_matrix.visualization.viewer_3d import create_nurbs_viewer_3d
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
         return create_nurbs_viewer_3d(
             self.particles, self.domain, show=show, block=block, **kwargs
         )

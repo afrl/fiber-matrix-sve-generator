@@ -108,6 +108,9 @@ class Mesh3DPlotData:
     matrix_volume: float
     inclusion_volume: float
     mesh_volume_fraction: float
+    void_volume: float = 0.0
+    void_volume_fraction: float = 0.0
+    void_cavity_faces: Optional[np.ndarray] = None
 
 
 def _tet_volumes(nodes: np.ndarray, tets: np.ndarray) -> np.ndarray:
@@ -249,6 +252,44 @@ def load_3d_mesh_for_plotting(
         bbox_min = np.min(used_pts, axis=0)
         bbox_max = np.max(used_pts, axis=0)
 
+        # Identify internal void cavity boundary triangles (single-incident across all solid tets, off outer bbox)
+        all_solid_tets = (
+            np.vstack((matrix_tets, inclusion_tets))
+            if (matrix_tets.size > 0 and inclusion_tets.size > 0)
+            else (matrix_tets if matrix_tets.size > 0 else inclusion_tets)
+        )
+        cavity_faces = np.empty((0, 3), dtype=np.int64)
+        void_vol = 0.0
+        void_vf = 0.0
+        if all_solid_tets.size > 0:
+            ext_oriented = _extract_oriented_boundary_faces(nodes, all_solid_tets)
+            if ext_oriented.shape[0] > 0:
+                spans = bbox_max - bbox_min
+                extent = float(np.linalg.norm(spans))
+                tol_b = max(extent * 1e-4, 1e-12)
+                p0 = nodes[ext_oriented[:, 0]]
+                p1 = nodes[ext_oriented[:, 1]]
+                p2 = nodes[ext_oriented[:, 2]]
+                on_outer = np.zeros(ext_oriented.shape[0], dtype=bool)
+                for ax_i in range(3):
+                    lo_v = float(bbox_min[ax_i])
+                    hi_v = float(bbox_max[ax_i])
+                    on_outer |= (
+                        (np.abs(p0[:, ax_i] - lo_v) <= tol_b)
+                        & (np.abs(p1[:, ax_i] - lo_v) <= tol_b)
+                        & (np.abs(p2[:, ax_i] - lo_v) <= tol_b)
+                    )
+                    on_outer |= (
+                        (np.abs(p0[:, ax_i] - hi_v) <= tol_b)
+                        & (np.abs(p1[:, ax_i] - hi_v) <= tol_b)
+                        & (np.abs(p2[:, ax_i] - hi_v) <= tol_b)
+                    )
+                cavity_faces = ext_oriented[~on_outer]
+                box_vol = float(np.prod(spans))
+                if cavity_faces.shape[0] > 0 and box_vol > 0.0 and total_vol < box_vol:
+                    void_vol = max(0.0, box_vol - total_vol)
+                    void_vf = void_vol / box_vol
+
         return Mesh3DPlotData(
             nodes=nodes,
             matrix_tets=matrix_tets,
@@ -260,6 +301,9 @@ def load_3d_mesh_for_plotting(
             matrix_volume=mat_vol,
             inclusion_volume=inc_vol,
             mesh_volume_fraction=vf,
+            void_volume=void_vol,
+            void_volume_fraction=void_vf,
+            void_cavity_faces=cavity_faces,
         )
     finally:
         if gmsh.isInitialized():
@@ -800,6 +844,94 @@ def _attach_colorbar(
     return cbar
 
 
+def _collect_void_overlay_triangles(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    *,
+    show_periodic_ghosts: bool = True,
+    clip_to_domain: bool = False,
+    void_color: str = "#e11d48",
+    void_alpha: float = 0.42,
+    num_u: int = 14,
+    num_v: int = 20,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build shaded translucent triangle arrays ``(tris, facecolors, edgecolors)`` for void overlays."""
+    v_list = list(voids)
+    if not v_list:
+        return (
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty((0, 4), dtype=np.float64),
+            np.empty((0, 4), dtype=np.float64),
+        )
+
+    v_alpha = float(np.clip(void_alpha, 0.0, 1.0))
+    base_col = np.array(mcolors.to_rgba(void_color, alpha=v_alpha), dtype=np.float64)
+    ghost_col = np.array(
+        mcolors.to_rgba(void_color, alpha=min(0.18, 0.5 * v_alpha)), dtype=np.float64
+    )
+
+    t_chunks: List[np.ndarray] = []
+    fc_chunks: List[np.ndarray] = []
+    ec_chunks: List[np.ndarray] = []
+
+    for v in v_list:
+        lverts, tris, _ = v.shape.tessellate(num_u=num_u, num_v=num_v)
+        wverts = v.transform_points(lverts)
+        tv = wverts[tris]
+        eq_r = v.shape.compute_shape_metrics().equivalent_radius
+        amin, amax = v.get_world_aabb()
+        rel_shifts = domain.get_relevant_periodic_shifts(
+            amin, amax, margin=0.05 * eq_r, include_zero=False
+        )
+
+        if clip_to_domain:
+            mask = _filter_tris_in_domain(tv, domain)
+            tv = tv[mask]
+            for sh in rel_shifts:
+                gw = v.transform_points(lverts, shift=sh)
+                gtv = gw[tris]
+                gm = _filter_tris_in_domain(gtv, domain)
+                if np.any(gm):
+                    tv = np.concatenate((tv, gtv[gm]), axis=0)
+
+        if tv.shape[0] > 0:
+            raw_fc = np.broadcast_to(base_col, (tv.shape[0], 4)).copy()
+            shaded_fc = _shade_triangles_lambertian(tv, raw_fc, two_sided=True)
+            ec = shaded_fc.copy()
+            ec[:, :3] *= 0.55
+            ec[:, 3] = min(0.45, 0.85 * v_alpha)
+            t_chunks.append(tv)
+            fc_chunks.append(shaded_fc)
+            ec_chunks.append(ec)
+
+        if show_periodic_ghosts and not clip_to_domain and rel_shifts:
+            gu = max(8, num_u // 2)
+            gv = max(12, num_v // 2)
+            gl, gt, _ = v.shape.tessellate(num_u=gu, num_v=gv)
+            for sh in rel_shifts:
+                gtv = v.transform_points(gl, shift=sh)[gt]
+                g_fc = _shade_triangles_lambertian(
+                    gtv,
+                    np.broadcast_to(ghost_col, (gtv.shape[0], 4)).copy(),
+                    two_sided=True,
+                )
+                t_chunks.append(gtv)
+                fc_chunks.append(g_fc)
+                ec_chunks.append(np.zeros((gtv.shape[0], 4), dtype=np.float64))
+
+    if not t_chunks:
+        return (
+            np.empty((0, 3, 3), dtype=np.float64),
+            np.empty((0, 4), dtype=np.float64),
+            np.empty((0, 4), dtype=np.float64),
+        )
+    return (
+        np.concatenate(t_chunks, axis=0),
+        np.concatenate(fc_chunks, axis=0),
+        np.concatenate(ec_chunks, axis=0),
+    )
+
+
 def draw_cylinders_3d(
     cylinders: Sequence[DeformableCylinder3D],
     domain: BoxDomain3D,
@@ -819,6 +951,10 @@ def draw_cylinders_3d(
     title: Optional[str] = None,
     show_colorbar: bool = True,
     alpha: float = 1.0,
+    voids: Optional[Sequence[RigidNURBSParticle3D]] = None,
+    show_voids: bool = True,
+    void_color: str = "#e11d48",
+    void_alpha: float = 0.42,
 ) -> Tuple[Any, Any]:
     """Render 3D deformable cylinders inside a ``BoxDomain3D``.
 
@@ -1022,14 +1158,43 @@ def draw_cylinders_3d(
         all_tris_chunks.append(merged_ghosts)
         all_fc_chunks.append(shaded_ghosts)
 
-    if all_tris_chunks:
-        poly = Poly3DCollection(
-            np.concatenate(all_tris_chunks, axis=0),
-            facecolors=np.concatenate(all_fc_chunks, axis=0),
-            edgecolors="none",
-            linewidths=0.0,
-            zsort="average",
+    v_tris = np.empty((0, 3, 3), dtype=np.float64)
+    v_fc = np.empty((0, 4), dtype=np.float64)
+    v_ec = np.empty((0, 4), dtype=np.float64)
+    if show_voids and voids:
+        v_tris, v_fc, v_ec = _collect_void_overlay_triangles(
+            voids,
+            domain,
+            show_periodic_ghosts=show_periodic_ghosts,
+            clip_to_domain=clip_to_domain,
+            void_color=void_color,
+            void_alpha=void_alpha,
         )
+
+    if all_tris_chunks or v_tris.shape[0] > 0:
+        if v_tris.shape[0] > 0:
+            cyl_ec_chunks = [
+                np.zeros((chunk.shape[0], 4), dtype=np.float64)
+                for chunk in all_tris_chunks
+            ]
+            all_tris_chunks.append(v_tris)
+            all_fc_chunks.append(v_fc)
+            cyl_ec_chunks.append(v_ec)
+            poly = Poly3DCollection(
+                np.concatenate(all_tris_chunks, axis=0),
+                facecolors=np.concatenate(all_fc_chunks, axis=0),
+                edgecolors=np.concatenate(cyl_ec_chunks, axis=0),
+                linewidths=0.25,
+                zsort="average",
+            )
+        else:
+            poly = Poly3DCollection(
+                np.concatenate(all_tris_chunks, axis=0),
+                facecolors=np.concatenate(all_fc_chunks, axis=0),
+                edgecolors="none",
+                linewidths=0.0,
+                zsort="average",
+            )
         ax.add_collection3d(poly)
 
     if show_centerlines and centerline_segs:
@@ -1076,6 +1241,10 @@ def draw_nurbs_particles_3d(
     title: Optional[str] = None,
     show_colorbar: bool = True,
     alpha: float = 1.0,
+    voids: Optional[Sequence[RigidNURBSParticle3D]] = None,
+    show_voids: bool = True,
+    void_color: str = "#e11d48",
+    void_alpha: float = 0.42,
 ) -> Tuple[Any, Any]:
     """Render 3D rigid closed irregular NURBS particles inside a ``BoxDomain3D``.
 
@@ -1246,6 +1415,22 @@ def draw_nurbs_particles_3d(
         all_tris_chunks.append(merged_ghosts)
         all_fc_chunks.append(shaded_ghosts)
         all_ec_chunks.append(ghost_edges)
+
+    if show_voids and voids:
+        v_tris, v_fc, v_ec = _collect_void_overlay_triangles(
+            voids,
+            domain,
+            show_periodic_ghosts=show_periodic_ghosts,
+            clip_to_domain=False,
+            void_color=void_color,
+            void_alpha=void_alpha,
+            num_u=max(10, num_u),
+            num_v=max(16, num_v),
+        )
+        if v_tris.shape[0] > 0:
+            all_tris_chunks.append(v_tris)
+            all_fc_chunks.append(v_fc)
+            all_ec_chunks.append(v_ec)
 
     if all_tris_chunks:
         poly = Poly3DCollection(
@@ -1423,6 +1608,8 @@ def draw_mesh_3d(
     azim: float = -52.0,
     title: Optional[str] = None,
     inclusion_group_name: Optional[str] = None,
+    highlight_void_cavities: bool = True,
+    void_cavity_color: str = "#fda4af",
 ) -> Tuple[Any, Any]:
     """Render a conforming 3D tetrahedral volume mesh with cutaway inspection.
 
@@ -1500,6 +1687,9 @@ def draw_mesh_3d(
     mat_tris = np.empty((0, 3, 3), dtype=np.float64)
     inc_tris = np.empty((0, 3, 3), dtype=np.float64)
 
+    mat_faces = np.empty((0, 3), dtype=np.int64)
+    inc_faces = np.empty((0, 3), dtype=np.int64)
+
     if show_matrix and mesh_data.matrix_tets.shape[0] > 0:
         kept_mat = _apply_tet_cutaway(
             nodes,
@@ -1533,15 +1723,32 @@ def draw_mesh_3d(
     # Build shaded facecolors and crisp wireframe edgecolors.
     mat_base = np.array(mcolors.to_rgba(matrix_color, alpha=m_alpha), dtype=np.float64)
     inc_base = np.array(mcolors.to_rgba(inclusion_color, alpha=i_alpha), dtype=np.float64)
+    mat_raw_fc = np.broadcast_to(mat_base, (mat_tris.shape[0], 4)).copy()
+    inc_raw_fc = np.broadcast_to(inc_base, (inc_tris.shape[0], 4)).copy()
+
+    if (
+        highlight_void_cavities
+        and mesh_data.void_cavity_faces is not None
+        and mesh_data.void_cavity_faces.shape[0] > 0
+    ):
+        cav_sorted = np.ascontiguousarray(np.sort(mesh_data.void_cavity_faces, axis=1), dtype=np.int64)
+        cav_view = cav_sorted.view(np.dtype((np.void, 3 * cav_sorted.dtype.itemsize))).ravel()
+        cav_rgba = np.array(mcolors.to_rgba(void_cavity_color, alpha=m_alpha), dtype=np.float64)
+        if mat_faces.shape[0] > 0:
+            ms = np.ascontiguousarray(np.sort(mat_faces, axis=1), dtype=np.int64)
+            mv = ms.view(np.dtype((np.void, 3 * ms.dtype.itemsize))).ravel()
+            hit_m = np.isin(mv, cav_view)
+            if np.any(hit_m):
+                mat_raw_fc[hit_m] = cav_rgba
 
     mat_shaded = _shade_triangles_lambertian(
         mat_tris,
-        np.broadcast_to(mat_base, (mat_tris.shape[0], 4)).copy(),
+        mat_raw_fc,
         two_sided=False,
     )
     inc_shaded = _shade_triangles_lambertian(
         inc_tris,
-        np.broadcast_to(inc_base, (inc_tris.shape[0], 4)).copy(),
+        inc_raw_fc,
         two_sided=False,
     )
 
@@ -1638,6 +1845,66 @@ def save_nurbs_figure_3d(
     fig = plt.figure(figsize=figsize, facecolor="white")
     try:
         draw_nurbs_particles_3d(particles, domain, fig=fig, **kwargs)
+        fig.savefig(str(out), dpi=int(dpi), bbox_inches="tight", facecolor="white")
+    finally:
+        plt.close(fig)
+    return out
+
+
+def draw_voids_3d(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    *,
+    fig: Optional[Any] = None,
+    ax: Optional[Any] = None,
+    show_periodic_ghosts: bool = True,
+    show_domain_box: bool = True,
+    color_by: str = "index",
+    cmap: str = "plasma",
+    num_u: int = 16,
+    num_v: int = 24,
+    elev: float = 24.0,
+    azim: float = -52.0,
+    title: Optional[str] = None,
+    show_colorbar: bool = True,
+    alpha: float = 0.78,
+) -> Tuple[Any, Any]:
+    """Render 3D closed-NURBS void cavities inside a ``BoxDomain3D``."""
+    return draw_nurbs_particles_3d(
+        voids,
+        domain,
+        fig=fig,
+        ax=ax,
+        show_periodic_ghosts=show_periodic_ghosts,
+        show_domain_box=show_domain_box,
+        color_by=color_by,
+        cmap=cmap,
+        num_u=num_u,
+        num_v=num_v,
+        elev=elev,
+        azim=azim,
+        title=title,
+        show_colorbar=show_colorbar,
+        alpha=alpha,
+    )
+
+
+def save_voids_figure_3d(
+    voids: Sequence[RigidNURBSParticle3D],
+    domain: BoxDomain3D,
+    output_path: Union[str, Path],
+    *,
+    figsize: Tuple[float, float] = (8.0, 6.5),
+    dpi: int = 180,
+    **kwargs: Any,
+) -> Path:
+    """Render and save a static 3D closed-NURBS void figure to ``output_path``."""
+    _check_matplotlib()
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig = plt.figure(figsize=figsize, facecolor="white")
+    try:
+        draw_voids_3d(voids, domain, fig=fig, **kwargs)
         fig.savefig(str(out), dpi=int(dpi), bbox_inches="tight", facecolor="white")
     finally:
         plt.close(fig)

@@ -13,6 +13,7 @@ import numpy as np
 from fiber_matrix.models.beam import BeamEndCondition
 from fiber_matrix.models.boundary import BoundaryType
 from fiber_matrix.models.boundary_3d import BoxDomain3D, PlanarBoundary3D
+from fiber_matrix.models.coating import CoatingSpec
 from fiber_matrix.models.cylinder_3d import DeformableCylinder3D
 
 
@@ -965,7 +966,18 @@ class DeformableCylinderRVE3D:
     def __init__(self) -> None:
         self.domain: Optional[BoxDomain3D] = None
         self.cylinders: List[DeformableCylinder3D] = []
+        self.voids: List[Any] = []
+        self.coating: Optional[CoatingSpec] = None
         self.last_result: Optional[CylinderPackingResult] = None
+        self.last_orientation_result: Optional[Any] = None
+
+    def set_coating(self, coating: Optional[CoatingSpec]) -> None:
+        """Attach or clear a :class:`CoatingSpec` on this 3D cylinder RVE."""
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        self.coating = coating
 
     def initialize_box_rve(
         self,
@@ -994,6 +1006,12 @@ class DeformableCylinderRVE3D:
         seed: Optional[int] = None,
         continuous: bool = False,
         waviness_harmonics: int = 1,
+        *,
+        target_orientation_tensor: Optional[np.ndarray] = None,
+        target_orientation_tensor_4: Optional[np.ndarray] = None,
+        orientation_method: str = "bingham",
+        orientation_refine: bool = True,
+        coating: Optional[CoatingSpec] = None,
     ) -> "DeformableCylinderRVE3D":
         """Initialize a 3D box RVE of finite (chopped) or infinite-length (continuous) deformable cylinders."""
         if isinstance(num_fibers, bool) or not isinstance(num_fibers, (int, np.integer)) or num_fibers < 1:
@@ -1048,6 +1066,23 @@ class DeformableCylinderRVE3D:
             raise ValueError("misalignment_std_deg must be finite and >= 0.")
         if not math.isfinite(max_mis) or not (0.0 <= max_mis < 90.0):
             raise ValueError("max_misalignment_deg must be finite in [0, 90).")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        if target_orientation_tensor_4 is not None and target_orientation_tensor is None:
+            raise ValueError(
+                "target_orientation_tensor_4 requires target_orientation_tensor to be specified."
+            )
+        if target_orientation_tensor is not None:
+            if initial_orientations is not None:
+                raise ValueError(
+                    "Cannot specify both initial_orientations and target_orientation_tensor."
+                )
+            if is_continuous:
+                raise ValueError(
+                    "target_orientation_tensor is supported only for finite/chopped fibers (continuous=False)."
+                )
 
         face_btypes = BoxDomain3D._resolve_boundary_types(boundary_type)
         z_periodic = face_btypes[4] is BoundaryType.PERIODIC
@@ -1081,11 +1116,46 @@ class DeformableCylinderRVE3D:
         wave_slopes = np.zeros(n_fib, dtype=np.float64)
         wave_phis = np.zeros(n_fib, dtype=np.float64)
         wave_phases = np.zeros(n_fib, dtype=np.float64)
+        orient_sample_result: Optional[Any] = None
         use_periodic_waviness = (
-            is_continuous and z_periodic and initial_orientations is None and mis_std > 0.0
+            is_continuous
+            and z_periodic
+            and initial_orientations is None
+            and target_orientation_tensor is None
+            and mis_std > 0.0
         )
 
-        if initial_orientations is not None:
+        if target_orientation_tensor is not None:
+            from fiber_matrix.generation.orientation_sampling import (
+                sample_orientations_bingham,
+                sample_orientations_folgar_tucker,
+            )
+
+            method_norm = str(orientation_method).strip().lower().replace("-", "_")
+            orient_seed = int(rng.integers(0, 2**31 - 1))
+            if method_norm == "bingham":
+                orient_sample_result = sample_orientations_bingham(
+                    n_fib,
+                    target_orientation_tensor,
+                    target_a4=target_orientation_tensor_4,
+                    refine=bool(orientation_refine),
+                    seed=orient_seed,
+                )
+            elif method_norm == "folgar_tucker":
+                orient_sample_result = sample_orientations_folgar_tucker(
+                    n_fib,
+                    target_a2=target_orientation_tensor,
+                    target_a4=target_orientation_tensor_4,
+                    refine=bool(orientation_refine),
+                    seed=orient_seed,
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported orientation_method {orientation_method!r}; "
+                    "expected 'bingham' or 'folgar_tucker'."
+                )
+            directions = orient_sample_result.orientations.copy()
+        elif initial_orientations is not None:
             if len(initial_orientations) != n_fib:
                 raise ValueError("initial_orientations must have length num_fibers.")
             for k, orient in enumerate(initial_orientations):
@@ -1261,26 +1331,35 @@ class DeformableCylinderRVE3D:
             wave_amp1 = np.zeros(n_fib, dtype=np.float64)
             wave_amp2 = np.zeros(n_fib, dtype=np.float64)
 
-            # 4. Validate geometric fit against Lz for finite cylinders.
-            lz = float(domain.dims[2])
-            b_bot = domain.face_map["bottom"].type
-            b_top = domain.face_map["top"].type
+            # 4. Validate geometric fit along all 3 axes for finite/chopped cylinders.
+            coat_extra = (
+                coating.total_thickness
+                if (coating is not None and not coating.allow_coating_merge)
+                else 0.0
+            )
+            axis_names = ("x", "y", "z")
             for k in range(n_fib):
-                cos_t = abs(float(directions[k, 2]))
-                sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
-                r_k = float(radii_arr[k])
-                if b_bot is BoundaryType.PERIODIC:
-                    if resolved_length * cos_t + 2.0 * r_k >= lz:
-                        raise ValueError(
-                            f"Fiber length {resolved_length} with radius {r_k} cannot clear "
-                            f"self-periodic image in periodic Lz={lz}."
-                        )
-                else:
-                    if resolved_length * cos_t + 2.0 * r_k * sin_t >= lz:
-                        raise ValueError(
-                            f"Fiber length {resolved_length} with radius {r_k} does not fit "
-                            f"inside non-periodic Lz={lz} ({b_bot.name}/{b_top.name})."
-                        )
+                r_fit = float(radii_arr[k]) + coat_extra
+                for axis in range(3):
+                    l_ax = float(domain.dims[axis])
+                    d_ax = abs(float(directions[k, axis]))
+                    sin_ax = math.sqrt(max(0.0, 1.0 - d_ax * d_ax))
+                    b_lo = domain.boundaries[2 * axis].type
+                    b_hi = domain.boundaries[2 * axis + 1].type
+                    if b_lo is BoundaryType.PERIODIC:
+                        if resolved_length * d_ax + 2.0 * r_fit >= l_ax:
+                            raise ValueError(
+                                f"Fiber {k} (length {resolved_length:.6g}, effective radius {r_fit:.6g}, "
+                                f"|d_{axis_names[axis]}|={d_ax:.4g}) cannot clear its self-periodic image "
+                                f"in periodic L{axis_names[axis]}={l_ax:.6g}."
+                            )
+                    else:
+                        if resolved_length * d_ax + 2.0 * r_fit * sin_ax >= l_ax:
+                            raise ValueError(
+                                f"Fiber {k} (length {resolved_length:.6g}, effective radius {r_fit:.6g}, "
+                                f"|d_{axis_names[axis]}|={d_ax:.4g}) does not fit inside non-periodic "
+                                f"L{axis_names[axis]}={l_ax:.6g} ({b_lo.name}/{b_hi.name})."
+                            )
 
         # 5. Initial midpoints.
         if initial_midpoints is not None:
@@ -1296,9 +1375,18 @@ class DeformableCylinderRVE3D:
                         mids[k, 2] = z_mid
         else:
             mids = np.empty((n_fib, 3), dtype=np.float64)
-            aligned_mode = mis_std == 0.0 and initial_orientations is None
+            aligned_mode = (
+                mis_std == 0.0
+                and initial_orientations is None
+                and target_orientation_tensor is None
+            )
+            coat_extra_mid = (
+                coating.total_thickness
+                if (coating is not None and not coating.allow_coating_merge)
+                else 0.0
+            )
             for k in range(n_fib):
-                r_k = float(radii_arr[k])
+                r_k = float(radii_arr[k]) + coat_extra_mid
                 d_k = directions[k]
                 len_k = float(fiber_lengths[k])
                 wave_r_k = math.hypot(float(wave_amp1[k]), float(wave_amp2[k]))
@@ -1353,7 +1441,10 @@ class DeformableCylinderRVE3D:
 
         self.domain = domain
         self.cylinders = cylinders
+        self.voids = []
+        self.coating = coating
         self.last_result = None
+        self.last_orientation_result = orient_sample_result
         return self
 
     def solve(
@@ -1365,10 +1456,99 @@ class DeformableCylinderRVE3D:
         samples_per_element: int = 2,
         tol: Optional[float] = None,
         iteration_callback: Optional[Callable[[int, float, float], None]] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> CylinderPackingResult:
         """Run the coupled deformable cylinder packing solver on the initialized RVE."""
         if self.domain is None:
             raise ValueError("Call initialize_box_rve() before solve().")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        eff_coating = self.coating if coating is None else coating
+
+        if (
+            eff_coating is not None
+            and not eff_coating.allow_coating_merge
+            and len(self.cylinders) > 0
+        ):
+            total_t = eff_coating.total_thickness
+            avg_core_r = float(np.mean([c.radius for c in self.cylinders]))
+            avg_outer_r = float(np.mean([c.radius + total_t for c in self.cylinders]))
+            eff_spacing_ratio = (
+                float(min_spacing_ratio) * (avg_core_r / avg_outer_r)
+                if avg_outer_r > 0.0
+                else float(min_spacing_ratio)
+            )
+            coated_cyls: List[DeformableCylinder3D] = []
+            for c in self.cylinders:
+                r_out = c.radius + total_t
+                # Scale E by (r_core / r_out)^4 so EI and K_full match the core beam identically
+                e_equiv = c.youngs_modulus * ((c.radius / r_out) ** 4)
+                proxy = DeformableCylinder3D(
+                    index=c.index,
+                    midpoint=c.midpoint.copy(),
+                    direction=c.direction.copy(),
+                    length=c.length,
+                    radius=r_out,
+                    youngs_modulus=e_equiv,
+                    end_condition=c.beam.end_condition,
+                    num_elements=c.beam.num_elements,
+                    foundation_stiffness=c.beam.foundation_stiffness,
+                    max_deflection_ratio=c.max_deflection_ratio,
+                    continuous=c.continuous,
+                    waviness_amplitude_1=c.waviness_amplitude_1,
+                    waviness_amplitude_2=c.waviness_amplitude_2,
+                    waviness_phase_1=c.waviness_phase_1,
+                    waviness_phase_2=c.waviness_phase_2,
+                    waviness_harmonics=c.waviness_harmonics,
+                )
+                proxy.nodal_loads_1 = c.nodal_loads_1.copy()
+                proxy.nodal_loads_2 = c.nodal_loads_2.copy()
+                proxy.dofs_1 = c.dofs_1.copy()
+                proxy.dofs_2 = c.dofs_2.copy()
+                coated_cyls.append(proxy)
+
+            solver = DeformableCylinderPackingSolver3D(
+                min_spacing_ratio=eff_spacing_ratio,
+                iterations_max=iterations_max,
+                bending_relaxation=bending_relaxation,
+                rigid_mobility=rigid_mobility,
+                samples_per_element=samples_per_element,
+                tol=tol,
+                iteration_callback=iteration_callback,
+            )
+            coated_res = solver.solve(coated_cyls, self.domain)
+
+            for c_core, c_coat in zip(self.cylinders, coated_cyls):
+                c_core.midpoint = c_coat.midpoint.copy()
+                c_core.nodal_loads_1 = c_coat.nodal_loads_1.copy()
+                c_core.nodal_loads_2 = c_coat.nodal_loads_2.copy()
+                c_core.dofs_1 = c_coat.dofs_1.copy()
+                c_core.dofs_2 = c_coat.dofs_2.copy()
+
+            core_vol = sum(
+                math.pi * (c.radius**2) * c.arc_length() for c in self.cylinders
+            )
+            result = CylinderPackingResult(
+                converged=coated_res.converged,
+                iterations=coated_res.iterations,
+                max_overlap=coated_res.max_overlap,
+                max_boundary_violation=coated_res.max_boundary_violation,
+                mean_max_deflection=coated_res.mean_max_deflection,
+                max_deflection=coated_res.max_deflection,
+                total_bending_energy=sum(c.bending_energy() for c in self.cylinders),
+                mean_max_curvature=coated_res.mean_max_curvature,
+                mean_misalignment_deg=coated_res.mean_misalignment_deg,
+                mean_rms_tangent_misalignment_deg=coated_res.mean_rms_tangent_misalignment_deg,
+                mean_max_bending_angle_deg=coated_res.mean_max_bending_angle_deg,
+                volume_fraction=float(core_vol / self.domain.volume),
+                cylinders=list(self.cylinders),
+            )
+            self.last_result = result
+            return result
+
         solver = DeformableCylinderPackingSolver3D(
             min_spacing_ratio=min_spacing_ratio,
             iterations_max=iterations_max,
@@ -1380,6 +1560,26 @@ class DeformableCylinderRVE3D:
         )
         result = solver.solve(self.cylinders, self.domain)
         self.last_result = result
+        return result
+
+    def insert_voids(
+        self,
+        num_voids: int,
+        void_vf: Optional[float] = 0.05,
+        **kwargs: Any,
+    ) -> Any:
+        """Insert 3D closed-NURBS voids into the initialized RVE (overlapping cylinders freely)."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before insert_voids().")
+        from fiber_matrix.generation.void_insertion_3d import insert_voids_in_domain
+
+        result = insert_voids_in_domain(
+            domain=self.domain,
+            num_voids=num_voids,
+            void_vf=void_vf,
+            **kwargs,
+        )
+        self.voids = list(result.voids)
         return result
 
     def create_mesh(
@@ -1394,6 +1594,10 @@ class DeformableCylinderRVE3D:
             DeformableCylinderMesher3D,
         )
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
+        if "coating" not in kwargs and self.coating is not None:
+            kwargs["coating"] = self.coating
         return DeformableCylinderMesher3D(mesh_name).create_mesh(
             self.cylinders, self.domain, **kwargs
         )
@@ -1404,6 +1608,8 @@ class DeformableCylinderRVE3D:
             raise ValueError("Call initialize_box_rve() before draw().")
         from fiber_matrix.visualization.plotting_3d import draw_cylinders_3d
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
         return draw_cylinders_3d(self.cylinders, self.domain, **kwargs)
 
     def animate(
@@ -1436,6 +1642,8 @@ class DeformableCylinderRVE3D:
             raise ValueError("Call initialize_box_rve() before create_viewer().")
         from fiber_matrix.visualization.viewer_3d import create_cylinder_viewer_3d
 
+        if "voids" not in kwargs and self.voids:
+            kwargs["voids"] = self.voids
         return create_cylinder_viewer_3d(
             self.cylinders, self.domain, show=show, block=block, **kwargs
         )

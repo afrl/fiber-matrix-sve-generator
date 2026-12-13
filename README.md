@@ -12,6 +12,7 @@ A Python library for generating Representative Volume Elements (RVEs) and Statis
 - **3D Microstructure Packing**:
   - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models both finite-length (chopped) and infinite-length continuous (`continuous=True` or `fiber_length=math.inf`) misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending (and $C^\infty$ periodic waviness for 3D-periodic continuous fibers) and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
   - **3D Rigid Closed Irregular NURBS Particles**: Generates distinct watertight genus-0 irregular shapes (`ParticleShapeDescriptor`, `generate_nerds_nurbs_particle`, `ClosedNURBSShape`) and solves non-overlapping packing via rigid translation and SO(3) quaternion rotation (`RigidNURBSPackingRVE3D`), independently verified for clearance and strict rigidity (`verify_nurbs_packing_independent`).
+  - **3D Closed-NURBS Void Insertion & Porosity Subtraction**: Inserts irregular closed-NURBS pores (`VoidShapeDescriptor`, `RigidNURBSVoid3D`, `VoidPackingRVE3D`, `rve.insert_voids(...)`, `rve.insert_voids_3d(...)`) with either non-overlapping SO(3) relaxation or boolean void-void coalescence (`allow_void_overlap=True`) and QMC porosity calibration, freely overlapping fibers/inclusions and subtracting from solid volumes while preserving perforated 3D periodicity.
 - **Conforming 2D & 3D Meshing**:
   - Unstructured 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) via GMSH OpenCASCADE boolean fragmentation with periodic node verification (`KDTree`).
   - **Native 3D Conforming Volume Meshing**: Exact OpenCASCADE curved swept pipes (`DeformableCylinderMesher3D`) and Boehm knot-insertion split closed NURBS solids (`RigidNURBSMesher3D`) with conformal shared matrix/inclusion interfaces, physical volume/surface/interface/anchor groups, bidirectional 3D periodicity enforcement, and independent mesh quality verification (`verify_3d_volume_mesh`).
@@ -448,7 +449,65 @@ Native 3D conforming meshes (`DeformableCylinderMesher3D` and `RigidNURBSMesher3
 - **Volume groups (3D)**: `Matrix` and `Fibers` (cylinders) or `Particles` (NURBS particles; customizable via `inclusion_group_name`).
 - **Exterior boundary surface groups (2D)**: `Matrix_{Side}` and `{Fibers|Particles}_{Side}` when `surface_groups=True`, optional `composite_{side}` when `composite_surface_groups=True`, and optional shared internal `Interface` surfaces when `interface_group=True`.
 - **Anchor node groups (0D)**: `anchor_xyz`, `anchor_yz`, and `anchor_z` when `anchor_node_groups=True`.
-- **Non-uniform refinement**: Pass `uniform_mesh=False` with `fiber_mesh_size` (or `particle_mesh_size`), `matrix_mesh_size`, `boundary_mesh_size`, `interface_refinement_distance`, and `boundary_refinement_distance`.
+- **Non-uniform refinement**: Pass `uniform_mesh=False` with `fiber_mesh_size` (or `particle_mesh_size`), `void_mesh_size`, `matrix_mesh_size`, `boundary_mesh_size`, `interface_refinement_distance`, and `boundary_refinement_distance`.
+
+### 6. 3D Closed-NURBS Voids & Porosity Subtraction
+
+Insert irregular closed-NURBS void cavities into any 3D RVE (`DeformableCylinderRVE3D.insert_voids`, `RigidNURBSPackingRVE3D.insert_voids`, `FiberRVE.insert_voids_3d`, or standalone `VoidPackingRVE3D`). Voids freely overlap fibers and inclusions, optionally coalesce (`allow_void_overlap=True`), subtract from solid volumes during meshing, and preserve perforated 3D periodicity (see [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py) and [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py)):
+
+```python
+from fiber_matrix import (
+    BoundaryType,
+    VoidPackingRVE3D,
+    VoidShapeDescriptor,
+    save_mesh_figure_3d,
+    save_voids_figure_3d,
+    verify_3d_volume_mesh,
+    verify_void_configuration,
+)
+
+# 1. Initialize a 3-axis periodic porous RVE of irregular closed-NURBS voids
+void_descs = [
+    VoidShapeDescriptor.inter_fiber_tubular(equivalent_radius=1.0, elongation=2.0, seed=50 + i)
+    for i in range(4)
+]
+rve = VoidPackingRVE3D()
+rve.initialize_box_rve(
+    num_voids=len(void_descs),
+    void_vf=0.12,
+    boundary_type=BoundaryType.PERIODIC,
+    shape_descriptors=void_descs,
+    allow_void_overlap=False,
+    seed=17,
+)
+
+# 2. Relax void-void overlaps via SO(3) + translation and export GIF
+result, gif_path = rve.animate(
+    "voids_3d_relaxation.gif",
+    solve_kwargs={"min_spacing_ratio": 0.05, "iterations_max": 300},
+    max_frames=16,
+)
+void_report = verify_void_configuration(
+    rve.voids, rve.domain, allow_void_overlap=False, min_gap=0.05 * 2.0, target_void_vf=0.12
+)
+assert result.converged and void_report.passed
+
+# 3. Subtract voids from the 3D volume mesh and verify perforated periodicity
+mesh_result = rve.create_mesh(
+    mesh_name="porous_rve_3d",
+    mesh_size_factor=0.80,
+    check_periodicity=True,
+    surface_groups=True,
+    anchor_node_groups=True,
+    void_surface_group=True,
+)
+quality = verify_3d_volume_mesh(mesh_result.msh_path, rve.domain, check_periodicity=True)
+assert quality.passed and quality.periodicity_passed and quality.void_surface_face_count > 0
+
+# 4. Save static 3D void microstructure & cutaway porous mesh figures
+save_voids_figure_3d(rve.voids, rve.domain, "voids_3d.png", color_by="sphericity")
+save_mesh_figure_3d(mesh_result.msh_path, "porous_3d_mesh.png", cutaway="octant")
+```
 
 ## Documentation
 

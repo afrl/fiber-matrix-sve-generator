@@ -11,3 +11,6 @@
 
 ## 3D Rigid NURBS Particle Packing
 ::: fiber_matrix.generation.nurbs_packing_3d
+
+## 3D Void Insertion & Porosity Calibration
+::: fiber_matrix.generation.void_insertion_3d

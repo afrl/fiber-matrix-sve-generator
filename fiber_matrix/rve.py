@@ -1,6 +1,6 @@
 import math
 import numpy as np
-from typing import List, Tuple, Optional, Sequence, Union
+from typing import Dict, List, Mapping, Tuple, Optional, Sequence, Union
 from pathlib import Path
 
 try:
@@ -9,6 +9,8 @@ except ImportError:
     plt = None
 
 from .models.boundary import LinearBoundary, BoundaryType
+from .models.coating import CoatingSpec
+from .models.defects_2d import DebondArc2D, MatrixMicrocrack2D, Pore2D
 from .models.fiber import Fiber, PeriodicPrimaryFiber
 from .generation.placement import FiberPlacementSolver
 from .meshing.gmsh_mesher import GmshMesher
@@ -34,6 +36,20 @@ class FiberRVE:
         self.fiber_vf: float = 0.0
         self.radii: List[float] = []
         self.rve_dims: List[float] = []
+        self.voids_3d: list = []
+        self.voids_3d_domain = None
+        self.coating: Optional[CoatingSpec] = None
+        self.pores_2d: List[Pore2D] = []
+        self.debond_arcs: List[DebondArc2D] = []
+        self.matrix_microcracks: List[MatrixMicrocrack2D] = []
+
+    def set_coating(self, coating: Optional[CoatingSpec]) -> None:
+        """Attach or clear a :class:`CoatingSpec` on this 2D/extruded-3D RVE."""
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        self.coating = coating
 
     # ---------------------
     # Initialization
@@ -101,6 +117,8 @@ class FiberRVE:
         fixed_height: Optional[float] = None,
         boundary_type: Union[BoundaryType, Sequence[BoundaryType]] = BoundaryType.PERIODIC,
         radii: Optional[Sequence[float]] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> List[float]:
         """Calculates dimensions of the RVE and generates fiber radii distribution.
 
@@ -136,9 +154,17 @@ class FiberRVE:
                 raise ValueError("rve_aspect_ratio must be strictly positive.")
         elif fixed_height <= 0.0:
             raise ValueError("fixed_height must be strictly positive.")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         self.fibers = []
         self.fiber_vf = 0.0
+        self.coating = coating
+        self.pores_2d = []
+        self.debond_arcs = []
+        self.matrix_microcracks = []
         self.radii = self._sample_radii(num_fibers, avg_diam, diam_std_dev, radii=radii)
         total_fiber_area = sum([math.pi * a * a for a in self.radii])
         rve_area = total_fiber_area / vf
@@ -169,6 +195,8 @@ class FiberRVE:
         diam_std_dev: float = 0.0,
         boundary_type: Union[BoundaryType, Sequence[BoundaryType]] = BoundaryType.PERIODIC,
         radii: Optional[Sequence[float]] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> List[float]:
         """Calculates dimensions and initializes a regular hexagonal RVE.
 
@@ -195,9 +223,17 @@ class FiberRVE:
         """
         if not (0.0 < vf < 1.0):
             raise ValueError("vf must be strictly between 0 and 1.")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         self.fibers = []
         self.fiber_vf = 0.0
+        self.coating = coating
+        self.pores_2d = []
+        self.debond_arcs = []
+        self.matrix_microcracks = []
         self.radii = self._sample_radii(num_fibers, avg_diam, diam_std_dev, radii=radii)
         total_fiber_area = sum([math.pi * a * a for a in self.radii])
         rve_area = total_fiber_area / vf
@@ -230,6 +266,8 @@ class FiberRVE:
         diam_std_dev: float = 0.0,
         boundary_type: Union[BoundaryType, Sequence[BoundaryType]] = BoundaryType.FINITE,
         radii: Optional[Sequence[float]] = None,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ) -> List[float]:
         """Initializes an RVE from an arbitrary simple polygon.
 
@@ -258,9 +296,17 @@ class FiberRVE:
             pts = [pts[0]] + list(reversed(pts[1:]))
             btypes = list(reversed(btypes))
             signed_area = -signed_area
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         self.fibers = []
         self.fiber_vf = 0.0
+        self.coating = coating
+        self.pores_2d = []
+        self.debond_arcs = []
+        self.matrix_microcracks = []
         self.radii = self._sample_radii(num_fibers, avg_diam, diam_std_dev, radii=radii)
         total_fiber_area = sum(math.pi * r * r for r in self.radii)
 
@@ -472,7 +518,10 @@ class FiberRVE:
                     )
                 )
 
-        max_r = max((f.radius for f in self.fibers), default=0.0)
+        extra_r = (
+            self.coating.max_outer_extent_increase if self.coating is not None else 0.0
+        )
+        max_r = max((f.radius for f in self.fibers), default=0.0) + extra_r
         for fiber in self.fibers:
             fiber.adjust_for_bounds(self.boundaries)
             fiber.calc_ghost_fibers(self.boundaries, max_fiber_radius=max_r)
@@ -507,6 +556,8 @@ class FiberRVE:
         visualization_path: Optional[str] = None,
         show_final: bool = False,
         iterations_max: int = 1000,
+        *,
+        coating: Optional[CoatingSpec] = None,
     ):
         """Executes the solver to resolve fiber overlaps and enforce spacing.
 
@@ -520,7 +571,20 @@ class FiberRVE:
             If True, displays the final RVE plot to screen. Default False.
         iterations_max : int, optional
             Maximum number of solver iterations. Default 1000.
+        coating : Optional[CoatingSpec], optional
+            Optional coating override. When attached with
+            ``allow_coating_merge=False``, enforces non-overlap and
+            ``FINITE``/``SYMMETRIC`` wall clearance on the outer coating
+            envelope ``r_core + coating.max_outer_extent_increase`` (supporting
+            eccentrically offset layers). When ``allow_coating_merge=True``,
+            packs fiber cores only so coating shells may coalesce during meshing.
         """
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        eff_coating = self.coating if coating is None else coating
+
         if not self.fibers:
             self.place_initial_fibers()
 
@@ -571,15 +635,44 @@ class FiberRVE:
             print("Matplotlib not installed. Visualization disabled.")
             callback = None
 
+        use_coating_envelope = (
+            eff_coating is not None
+            and not eff_coating.allow_coating_merge
+            and len(self.fibers) > 0
+        )
+        saved_core_radii: Optional[List[float]] = None
+        eff_spacing_ratio = float(min_spacing_ratio)
+        if use_coating_envelope:
+            assert eff_coating is not None
+            saved_core_radii = [float(f.radius) for f in self.fibers]
+            avg_core_r = float(np.mean(saved_core_radii))
+            env_inc = eff_coating.max_outer_extent_increase
+            for f, r_core in zip(self.fibers, saved_core_radii):
+                f.radius = r_core + env_inc
+                f.adjust_for_bounds(self.boundaries)
+            avg_env_r = float(np.mean([f.radius for f in self.fibers]))
+            if avg_env_r > 0.0:
+                eff_spacing_ratio = float(min_spacing_ratio) * (avg_core_r / avg_env_r)
+
         try:
             iterations = solver.solve_fiber_locations(
                 self.fibers,
                 self.boundaries,
-                min_spacing_ratio,
+                eff_spacing_ratio,
                 iteration_callback=callback,
                 iterations_max=iterations_max,
             )
         finally:
+            if saved_core_radii is not None:
+                assert eff_coating is not None
+                for f, r_core in zip(self.fibers, saved_core_radii):
+                    f.radius = r_core
+                max_r_ext = (
+                    max((f.radius for f in self.fibers), default=0.0)
+                    + eff_coating.max_outer_extent_increase
+                )
+                for f in self.fibers:
+                    f.calc_ghost_fibers(self.boundaries, max_fiber_radius=max_r_ext)
             # Save GIF if we have frames
             if captured_frames:
                 try:
@@ -646,6 +739,127 @@ class FiberRVE:
         )
 
     # ---------------------
+    # 2D Defects
+    # ---------------------
+
+    def insert_pores_2d(
+        self,
+        num_pores: int,
+        void_vf: float = 0.05,
+        **kwargs,
+    ):
+        """Insert irregular 2D pores into the RVE calibrated to ``void_vf``."""
+        if not self.boundaries:
+            raise ValueError(
+                "Initialize 2D RVE boundaries before calling insert_pores_2d()."
+            )
+        from .generation.defects_2d import insert_pores_2d as _insert_pores_2d
+
+        if "coating" not in kwargs and self.coating is not None:
+            kwargs["coating"] = self.coating
+        result = _insert_pores_2d(
+            boundaries=self.boundaries,
+            fibers=self.fibers,
+            num_pores=num_pores,
+            void_vf=void_vf,
+            **kwargs,
+        )
+        self.pores_2d = list(result.pores)
+        return result
+
+    def add_debond_arc(
+        self,
+        fiber_index: Union[int, DebondArc2D],
+        theta0: Optional[float] = None,
+        delta_theta: Optional[float] = None,
+        *,
+        emit_cohesive: bool = False,
+    ) -> DebondArc2D:
+        """Attach a prescribed interfacial debond arc to a target fiber."""
+        if isinstance(fiber_index, DebondArc2D):
+            arc = fiber_index
+        else:
+            if theta0 is None or delta_theta is None:
+                raise ValueError(
+                    "theta0 and delta_theta are required when fiber_index is an integer."
+                )
+            arc = DebondArc2D(
+                fiber_index=int(fiber_index),
+                theta0=float(theta0),
+                delta_theta=float(delta_theta),
+                emit_cohesive=emit_cohesive,
+            )
+        if self.fibers:
+            valid_ids = {int(getattr(f, "index", i)) for i, f in enumerate(self.fibers)}
+            if arc.fiber_index not in valid_ids:
+                raise ValueError(
+                    f"DebondArc2D fiber_index={arc.fiber_index} out of range for {len(self.fibers)} fibers."
+                )
+        self.debond_arcs.append(arc)
+        return arc
+
+    def add_matrix_microcrack(
+        self,
+        points: Optional[Union[MatrixMicrocrack2D, Sequence[Sequence[float]], np.ndarray]] = None,
+        *,
+        center: Optional[Sequence[float]] = None,
+        length: Optional[float] = None,
+        angle: float = 0.0,
+        emit_cohesive: bool = False,
+    ) -> MatrixMicrocrack2D:
+        """Add an explicit pre-existing matrix microcrack polyline to this 2D RVE."""
+        next_idx = len(self.matrix_microcracks)
+        if isinstance(points, MatrixMicrocrack2D):
+            crack = points
+        elif points is not None:
+            crack = MatrixMicrocrack2D(
+                index=next_idx, points=points, emit_cohesive=emit_cohesive
+            )
+        elif center is not None and length is not None:
+            crack = MatrixMicrocrack2D.from_center_length_angle(
+                index=next_idx,
+                center=center,
+                length=float(length),
+                angle=float(angle),
+                emit_cohesive=emit_cohesive,
+            )
+        else:
+            raise ValueError(
+                "Provide either points/MatrixMicrocrack2D or both center and length."
+            )
+        self.matrix_microcracks.append(crack)
+        return crack
+
+    def generate_matrix_microcracks_2d(
+        self,
+        num_cracks: int,
+        crack_length: float,
+        **kwargs,
+    ) -> List[MatrixMicrocrack2D]:
+        """Generate random matrix microcracks strictly inside the 2D matrix."""
+        if not self.boundaries:
+            raise ValueError(
+                "Initialize 2D RVE boundaries before calling generate_matrix_microcracks_2d()."
+            )
+        from .generation.defects_2d import (
+            generate_matrix_microcracks_2d as _gen_cracks_2d,
+        )
+
+        if "pores" not in kwargs and self.pores_2d:
+            kwargs["pores"] = self.pores_2d
+        if "coating" not in kwargs and self.coating is not None:
+            kwargs["coating"] = self.coating
+        cracks = _gen_cracks_2d(
+            boundaries=self.boundaries,
+            fibers=self.fibers,
+            num_cracks=num_cracks,
+            crack_length=crack_length,
+            **kwargs,
+        )
+        self.matrix_microcracks = list(cracks)
+        return cracks
+
+    # ---------------------
     # Meshing
     # ---------------------
 
@@ -655,6 +869,14 @@ class FiberRVE:
         mesh_size_factor=1.0,
         visualize_gui=False,
         check_periodicity=False,
+        *,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Mapping[Tuple[str, str], str]] = None,
+        pores_2d: Optional[Sequence[Pore2D]] = None,
+        debond_arcs: Optional[Sequence[DebondArc2D]] = None,
+        matrix_microcracks: Optional[Sequence[MatrixMicrocrack2D]] = None,
+        void_boundary_group: bool = True,
     ):
         """Generates a mesh for the current RVE configuration using GMSH.
 
@@ -668,7 +890,50 @@ class FiberRVE:
             If True, opens the GMSH GUI to visualize mesh generation steps. Default False.
         check_periodicity : bool, optional
             If True, asserts that the generated mesh nodes on periodic boundaries match. Default False.
+        coating : Optional[CoatingSpec], optional
+            Optional coating override (defaults to ``self.coating``).
+        cohesive_interfaces : Optional[Sequence[Tuple[str, str]]], optional
+            Optional list of ``(group_a, group_b)`` material interface pairs for
+            post-meshing zero-thickness ``quad4`` cohesive zone insertion.
+        cohesive_group_names : Optional[Mapping[Tuple[str, str], str]], optional
+            Optional custom physical group names for emitted cohesive zones.
+        pores_2d : Optional[Sequence[Pore2D]], optional
+            Optional irregular 2D pores override (defaults to ``self.pores_2d``).
+        debond_arcs : Optional[Sequence[DebondArc2D]], optional
+            Optional debond arcs override (defaults to ``self.debond_arcs``).
+        matrix_microcracks : Optional[Sequence[MatrixMicrocrack2D]], optional
+            Optional matrix microcracks override (defaults to ``self.matrix_microcracks``).
+        void_boundary_group : bool, optional
+            If ``True`` and pores are present, emit ``"VoidBoundary"`` 1D group.
         """
+        eff_coating = self.coating if coating is None else coating
+        eff_pores = self.pores_2d if pores_2d is None else list(pores_2d)
+        eff_debonds = self.debond_arcs if debond_arcs is None else list(debond_arcs)
+        eff_cracks = (
+            self.matrix_microcracks
+            if matrix_microcracks is None
+            else list(matrix_microcracks)
+        )
+
+        if eff_pores or eff_debonds or eff_cracks:
+            from .meshing.defects_mesher_2d import DefectsMesher2D
+
+            mesher = DefectsMesher2D(mesh_name)
+            return mesher.create_mesh(
+                self.fibers,
+                self.boundaries,
+                pores=eff_pores,
+                debond_arcs=eff_debonds,
+                matrix_microcracks=eff_cracks,
+                coating=eff_coating,
+                cohesive_interfaces=cohesive_interfaces,
+                cohesive_group_names=cohesive_group_names,
+                mesh_size_factor=mesh_size_factor,
+                void_boundary_group=void_boundary_group,
+                check_periodicity=check_periodicity,
+                visualize_gui=visualize_gui,
+            )
+
         mesher = GmshMesher(mesh_name)
         mesher.create_mesh(
             self.fibers,
@@ -676,7 +941,44 @@ class FiberRVE:
             mesh_size_factor,
             visualize_gui,
             check_periodicity,
+            coating=eff_coating,
+            cohesive_interfaces=cohesive_interfaces,
+            cohesive_group_names=dict(cohesive_group_names)
+            if cohesive_group_names is not None
+            else None,
         )
+
+    def insert_voids_3d(
+        self,
+        num_voids: int,
+        thickness: Optional[float] = None,
+        void_vf: Optional[float] = 0.05,
+        periodic_z: bool = False,
+        **kwargs,
+    ):
+        """Insert 3D closed-NURBS voids into the extruded 3D prism ``boundaries x [0, thickness]``."""
+        if not self.boundaries:
+            raise ValueError("Initialize 2D RVE boundaries before calling insert_voids_3d().")
+        eff_thickness = (
+            float(thickness)
+            if thickness is not None
+            else (float(self.rve_dims[0]) if self.rve_dims else 1.0)
+        )
+        from .models.void_3d import PrismDomain3D
+        from .generation.void_insertion_3d import insert_voids_in_domain
+
+        prism = PrismDomain3D(
+            self.boundaries, eff_thickness, periodic_z=bool(periodic_z)
+        )
+        result = insert_voids_in_domain(
+            domain=prism,
+            num_voids=num_voids,
+            void_vf=void_vf,
+            **kwargs,
+        )
+        self.voids_3d = list(result.voids)
+        self.voids_3d_domain = prism
+        return result
 
     def create_3d_mesh(
         self,
@@ -697,6 +999,14 @@ class FiberRVE:
         interface_refinement_distance=None,
         boundary_refinement_distance=None,
         recombine_prisms=False,
+        voids=None,
+        void_surface_group=False,
+        void_mesh_size=None,
+        mirror_across_symmetric=None,
+        *,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Mapping[Tuple[str, str], str]] = None,
     ):
         """Generates a 3D volume mesh for the current RVE configuration using GMSH.
 
@@ -753,8 +1063,10 @@ class FiberRVE:
             elements instead of subdividing into tetrahedra. This can reduce
             radial-looking tetrahedral subdivision patterns. Default False.
         """
+        eff_voids = self.voids_3d if voids is None else voids
+        eff_coating = self.coating if coating is None else coating
         mesher = GmshMesher3D(mesh_name)
-        mesher.create_mesh(
+        return mesher.create_mesh(
             self.fibers,
             self.boundaries,
             thickness,
@@ -773,4 +1085,13 @@ class FiberRVE:
             interface_refinement_distance,
             boundary_refinement_distance,
             recombine_prisms,
+            voids=eff_voids,
+            void_surface_group=void_surface_group,
+            void_mesh_size=void_mesh_size,
+            mirror_across_symmetric=mirror_across_symmetric,
+            coating=eff_coating,
+            cohesive_interfaces=cohesive_interfaces,
+            cohesive_group_names=dict(cohesive_group_names)
+            if cohesive_group_names is not None
+            else None,
         )

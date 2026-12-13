@@ -1,5 +1,5 @@
 import sys
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.spatial import KDTree
 
@@ -11,6 +11,7 @@ except (ImportError, OSError) as exc:
     _gmsh_import_error = exc
 
 from fiber_matrix.models.boundary import LinearBoundary, BoundaryType
+from fiber_matrix.models.coating import CoatingSpec
 from fiber_matrix.models.fiber import Fiber, PeriodicPrimaryFiber
 
 
@@ -49,6 +50,10 @@ class GmshMesher:
         mesh_size_factor: float = 1.0,
         visualize_gui: bool = False,
         check_periodicity: bool = False,
+        *,
+        coating: Optional[CoatingSpec] = None,
+        cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
+        cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
     ):
         """Creates the mesh using GMSH.
 
@@ -64,6 +69,13 @@ class GmshMesher:
             If True, launches GMSH GUI to visualize the geometry/mesh. Default is False.
         check_periodicity : bool, optional
             If True, asserts that the generated mesh nodes on periodic boundaries match. Default is False.
+        coating : Optional[CoatingSpec], optional
+            Optional single- or multi-layer fiber coating / interphase specification.
+        cohesive_interfaces : Optional[Sequence[Tuple[str, str]]], optional
+            Optional list of ``(group_a, group_b)`` material interface pairs along which
+            to insert post-meshing zero-thickness ``quad4`` cohesive zone elements.
+        cohesive_group_names : Optional[Dict[Tuple[str, str], str]], optional
+            Optional custom physical group names for emitted cohesive zones.
 
         Notes
         -----
@@ -75,6 +87,10 @@ class GmshMesher:
 
         if not boundaries:
             raise ValueError("No boundaries provided.")
+        if coating is not None and not isinstance(coating, CoatingSpec):
+            raise ValueError(
+                f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
 
         gmsh.initialize()
         try:
@@ -84,10 +100,23 @@ class GmshMesher:
                 mesh_size_factor=mesh_size_factor,
                 visualize_gui=visualize_gui,
                 check_periodicity=check_periodicity,
+                coating=coating,
             )
         finally:
             if gmsh.isInitialized():
                 gmsh.finalize()
+
+        if cohesive_interfaces:
+            from fiber_matrix.meshing.cohesive import insert_cohesive_elements
+
+            insert_cohesive_elements(
+                self.mesh_name + ".msh",
+                cohesive_interfaces,
+                output_msh_path=self.mesh_name + ".msh",
+                output_vtk_path=self.mesh_name + ".vtk",
+                cohesive_group_names=cohesive_group_names,
+                domain=boundaries,
+            )
 
     def _build_and_write_mesh(
         self,
@@ -96,6 +125,7 @@ class GmshMesher:
         mesh_size_factor: float,
         visualize_gui: bool,
         check_periodicity: bool,
+        coating: Optional[CoatingSpec] = None,
     ):
         gmsh.model.add(self.mesh_name)
 
@@ -184,14 +214,21 @@ class GmshMesher:
         rve_wire = gmsh.model.occ.addWire(occ_line_tags)
         rve_face = gmsh.model.occ.addPlaneSurface([rve_wire])
 
-        # 2. Add Fibers (Disks)
+        # 2. Add Fibers (and optional Coating Layer Disks)
         fiber_disks = []
+        coating_layer_disks: List[List[int]] = (
+            [[] for _ in range(coating.num_layers)] if coating is not None else []
+        )
+        cum_thicknesses = coating.cumulative_thicknesses if coating is not None else ()
+        cum_offsets = coating.cumulative_offsets if coating is not None else ()
+        extra_extent = coating.max_outer_extent_increase if coating is not None else 0.0
+
         coords_min = np.min(all_b_points, axis=0)
         coords_max = np.max(all_b_points, axis=0)
-        max_r = max((f.radius for f in fibers), default=0.0)
+        max_r = max((f.radius for f in fibers), default=0.0) + extra_extent
 
         def overlaps_bbox(f):
-            tol = f.radius * 1.05
+            tol = (f.radius + extra_extent) * 1.05
             return not (
                 f.center[0] < coords_min[0] - tol
                 or f.center[0] > coords_max[0] + tol
@@ -208,14 +245,33 @@ class GmshMesher:
                 f.radius * scale_factor,
             )
 
+        def add_coating_disks(f):
+            for k, (ct, coff) in enumerate(zip(cum_thicknesses, cum_offsets)):
+                r_k = f.radius + ct
+                cx_k = f.center[0] + coff[0]
+                cy_k = f.center[1] + coff[1]
+                coating_layer_disks[k].append(
+                    gmsh.model.occ.addDisk(
+                        cx_k * scale_factor,
+                        cy_k * scale_factor,
+                        0,
+                        r_k * scale_factor,
+                        r_k * scale_factor,
+                    )
+                )
+
         for f in fibers:
             if hasattr(f, "calc_ghost_fibers"):
                 f.calc_ghost_fibers(boundaries, max_fiber_radius=max_r)
             if overlaps_bbox(f):
                 fiber_disks.append(add_fiber_disk(f))
+                if coating is not None:
+                    add_coating_disks(f)
             for g in getattr(f, "ghost_fibers", []):
                 if overlaps_bbox(g):
                     fiber_disks.append(add_fiber_disk(g))
+                    if coating is not None:
+                        add_coating_disks(g)
 
         gmsh.model.occ.synchronize()
 
@@ -229,21 +285,40 @@ class GmshMesher:
             clipped_fibers_dimtags, _ = gmsh.model.occ.intersect(
                 fiber_dimtags, [rve_dimtag], removeObject=True, removeTool=False
             )
+            clipped_fibers_dimtags = [dt for dt in clipped_fibers_dimtags if dt[0] == 2]
             gmsh.model.occ.synchronize()
         else:
             clipped_fibers_dimtags = []
 
+        clipped_layers_dimtags: List[List[Tuple[int, int]]] = []
+        for layer_disks in coating_layer_disks:
+            if layer_disks:
+                clipped_k, _ = gmsh.model.occ.intersect(
+                    [(2, t) for t in layer_disks],
+                    [rve_dimtag],
+                    removeObject=True,
+                    removeTool=False,
+                )
+                clipped_layers_dimtags.append([dt for dt in clipped_k if dt[0] == 2])
+                gmsh.model.occ.synchronize()
+            else:
+                clipped_layers_dimtags.append([])
+
         if visualize_gui:
             gmsh.fltk.run()
 
-        if clipped_fibers_dimtags:
+        all_tool_dimtags = list(clipped_fibers_dimtags)
+        for clipped_k in clipped_layers_dimtags:
+            all_tool_dimtags.extend(clipped_k)
+
+        if all_tool_dimtags:
             out_dimtags, out_dimtags_map = gmsh.model.occ.fragment(
-                [rve_dimtag], clipped_fibers_dimtags
+                [rve_dimtag], all_tool_dimtags
             )
             if not out_dimtags_map:
                 raise RuntimeError(
                     f"GMSH Fragment operation returned empty map. "
-                    f"rve_dimtag={rve_dimtag}, # clipped_fibers={len(clipped_fibers_dimtags)}"
+                    f"rve_dimtag={rve_dimtag}, # tools={len(all_tool_dimtags)}"
                 )
         else:
             out_dimtags = [rve_dimtag]
@@ -264,20 +339,38 @@ class GmshMesher:
         if visualize_gui:
             gmsh.fltk.run()
 
-        # 5. Identify Matrix vs Fibers
+        # 5. Identify Matrix, Fibers, and optional Interphase layers (strict priority order)
+        cursor = 1
         fiber_surface_tags = set()
         for i in range(len(clipped_fibers_dimtags)):
-            generated_dimtags = out_dimtags_map[1 + i]
-            for dt in generated_dimtags:
+            for dt in out_dimtags_map[cursor + i]:
                 if dt[0] == 2:
                     fiber_surface_tags.add(dt[1])
+        cursor += len(clipped_fibers_dimtags)
+
+        claimed_tags = set(fiber_surface_tags)
+        interphase_group_tags: Dict[str, List[int]] = {}
+        if coating is not None:
+            layer_names = coating.layer_group_names()
+            for k, clipped_k in enumerate(clipped_layers_dimtags):
+                raw_k = set()
+                for i in range(len(clipped_k)):
+                    for dt in out_dimtags_map[cursor + i]:
+                        if dt[0] == 2:
+                            raw_k.add(dt[1])
+                cursor += len(clipped_k)
+                exclusive_k = sorted(raw_k - claimed_tags)
+                claimed_tags.update(exclusive_k)
+                gname = layer_names[k]
+                interphase_group_tags.setdefault(gname, []).extend(exclusive_k)
 
         rve_related_tags = {
             dt[1] for dt in out_dimtags_map[0] if dt[0] == 2
         }
 
-        final_matrix_tags = list(rve_related_tags - fiber_surface_tags)
-        final_fiber_tags = list(fiber_surface_tags)
+        final_matrix_tags = sorted(rve_related_tags - claimed_tags)
+        final_fiber_tags = sorted(fiber_surface_tags)
+        all_interphase_tags = sorted(claimed_tags - fiber_surface_tags)
 
         gmsh.model.occ.synchronize()
 
@@ -359,7 +452,58 @@ class GmshMesher:
             p_fibers = gmsh.model.addPhysicalGroup(2, final_fiber_tags)
             gmsh.model.setPhysicalName(2, p_fibers, "Fibers")
 
-        if mesh_size_factor:
+        for gname, gtags in interphase_group_tags.items():
+            uniq_tags = sorted(set(gtags))
+            if uniq_tags:
+                p_inter = gmsh.model.addPhysicalGroup(2, uniq_tags)
+                gmsh.model.setPhysicalName(2, p_inter, gname)
+
+        if coating is not None and all_interphase_tags:
+            interphase_curves = sorted(
+                {
+                    abs(int(t))
+                    for d, t in gmsh.model.getBoundary(
+                        [(2, tag) for tag in all_interphase_tags],
+                        combined=False,
+                        oriented=False,
+                        recursive=False,
+                    )
+                    if d == 1
+                }
+            )
+            min_t = coating.min_layer_thickness
+            total_t = coating.total_thickness
+            avg_r = float(np.mean([f.radius for f in fibers])) if fibers else min_t
+            eff_mat_size = (
+                float(mesh_size_factor)
+                if mesh_size_factor
+                else max(rve_extent / 15.0, total_t)
+            )
+            h_coat = min(eff_mat_size, min_t / float(max(coating.radial_elements, 1)))
+
+            if interphase_curves:
+                f_dist = gmsh.model.mesh.field.add("Distance")
+                gmsh.model.mesh.field.setNumbers(f_dist, "CurvesList", interphase_curves)
+                gmsh.model.mesh.field.setNumber(f_dist, "Sampling", 100)
+
+                f_thresh = gmsh.model.mesh.field.add("Threshold")
+                gmsh.model.mesh.field.setNumber(f_thresh, "InField", f_dist)
+                gmsh.model.mesh.field.setNumber(f_thresh, "SizeMin", h_coat)
+                gmsh.model.mesh.field.setNumber(f_thresh, "SizeMax", eff_mat_size)
+                gmsh.model.mesh.field.setNumber(f_thresh, "DistMin", 0.5 * min_t)
+                gmsh.model.mesh.field.setNumber(
+                    f_thresh, "DistMax", max(4.0 * total_t, 0.5 * avg_r)
+                )
+
+                gmsh.model.mesh.field.setAsBackgroundMesh(f_thresh)
+                gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+                gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+                gmsh.option.setNumber("Mesh.MeshSizeMin", 0.25 * h_coat)
+                gmsh.option.setNumber("Mesh.MeshSizeMax", eff_mat_size)
+            elif mesh_size_factor:
+                gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
+        elif mesh_size_factor:
             gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
 
         gmsh.model.mesh.generate(2)

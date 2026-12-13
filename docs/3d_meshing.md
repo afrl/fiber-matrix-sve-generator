@@ -84,6 +84,11 @@ Set `uniform_mesh=False` to enable separate sizing controls:
 - `boundary_mesh_size`: fine size near exterior domain boundaries.
 - `interface_refinement_distance`: width of the interface refinement band.
 - `boundary_refinement_distance`: width of the exterior boundary refinement band.
+- `void_mesh_size`: target element size along internal void cavity walls when `voids` are subtracted.
+
+## 3D Closed-NURBS Void Subtraction
+
+Closed irregular NURBS voids (`VoidShapeDescriptor`, `RigidNURBSVoid3D`) can be inserted into `DeformableCylinderRVE3D` (`rve.insert_voids(...)`), `RigidNURBSPackingRVE3D` (`rve.insert_voids(...)`), extruded `FiberRVE` (`rve.insert_voids_3d(...)`), or standalone `VoidPackingRVE3D`. Voids freely overlap fibers and inclusions, subtract from both `Matrix` and `Fibers`/`Particles` via unified OpenCASCADE General Fuse fragmentation, preserve perforated 3D periodicity across periodic faces, and optionally tag cavity walls with `void_surface_group=True` (`VoidSurface`).
 
 ## Fixed Distribution Workflow
 
