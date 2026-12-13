@@ -601,9 +601,15 @@ class LaminateMesher3D(_BasePackingMesher3D):
             # Remove temporary clipping box
             gmsh.model.occ.remove([(3, clip_box)], recursive=True)
 
-            # 5. Unified OCC General Fuse fragmentation across slabs, fibers, delam patches, and voids
+            # 5. Pre-trim voids by ply fibers, then unified General Fuse fragmentation
             all_slabs = matrix_slab_dts + interply_slab_dts
             flat_fibers = [dt for ply_list in clipped_ply_fibers for dt in ply_list]
+            if clipped_void_solids and flat_fibers:
+                clipped_void_solids, sliver_vcut = self._trim_voids_by_solids(
+                    clipped_void_solids, flat_fibers, sliver_tol
+                )
+                discarded_slivers += sliver_vcut
+                has_voids_cut = len(clipped_void_solids) > 0
             all_tools = flat_fibers + clipped_delam_faces + clipped_void_solids
 
             if all_tools:
@@ -651,7 +657,7 @@ class LaminateMesher3D(_BasePackingMesher3D):
             # Skip 2D delamination patch tool entries in out_map
             cursor += len(clipped_delam_faces)
 
-            void_vol_tags = {
+            raw_void_tags = {
                 dt[1]
                 for mapped in out_map[cursor : cursor + len(clipped_void_solids)]
                 for dt in mapped
@@ -661,6 +667,9 @@ class LaminateMesher3D(_BasePackingMesher3D):
             all_fiber_union: Set[int] = set()
             for fset in raw_ply_fiber_vols:
                 all_fiber_union.update(fset)
+
+            # Voids subtract ONLY from resin (Interply / Matrix) — ply fibers stay intact.
+            void_vol_tags = raw_void_tags - all_fiber_union
 
             # Filter degenerate solid slivers
             surviving_cand = (raw_matrix_vols | raw_interply_vols | all_fiber_union) - void_vol_tags

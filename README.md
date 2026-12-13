@@ -12,7 +12,7 @@ A Python library for generating Representative Volume Elements (RVEs) and Statis
 - **3D Microstructure Packing**:
   - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models both finite-length (chopped) and infinite-length continuous (`continuous=True` or `fiber_length=math.inf`) misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending (and $C^\infty$ periodic waviness for 3D-periodic continuous fibers) and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
   - **3D Rigid Closed Irregular NURBS Particles**: Generates distinct watertight genus-0 irregular shapes (`ParticleShapeDescriptor`, `generate_nerds_nurbs_particle`, `ClosedNURBSShape`) and solves non-overlapping packing via rigid translation and SO(3) quaternion rotation (`RigidNURBSPackingRVE3D`), independently verified for clearance and strict rigidity (`verify_nurbs_packing_independent`).
-  - **3D Closed-NURBS Void Insertion & Porosity Subtraction**: Inserts irregular closed-NURBS pores (`VoidShapeDescriptor`, `RigidNURBSVoid3D`, `VoidPackingRVE3D`, `rve.insert_voids(...)`, `rve.insert_voids_3d(...)`) with either non-overlapping SO(3) relaxation or boolean void-void coalescence (`allow_void_overlap=True`) and QMC porosity calibration, freely overlapping fibers/inclusions and subtracting from solid volumes while preserving perforated 3D periodicity.
+  - **3D Closed-NURBS Void Insertion & Porosity Subtraction**: Inserts irregular closed-NURBS pores (`VoidShapeDescriptor`, `RigidNURBSVoid3D`, `VoidPackingRVE3D`, `rve.insert_voids(...)`, `rve.insert_voids_3d(...)`) with either non-overlapping SO(3) relaxation or boolean void-void coalescence (`allow_void_overlap=True`) and solid-masked QMC porosity calibration, subtracting exclusively from the `Matrix` while keeping fibers, particles, and interphases intact and preserving perforated 3D periodicity.
 - **Conforming 2D & 3D Meshing**:
   - Unstructured 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) via GMSH OpenCASCADE boolean fragmentation with periodic node verification (`KDTree`).
   - **Native 3D Conforming Volume Meshing**: Exact OpenCASCADE curved swept pipes (`DeformableCylinderMesher3D`) and Boehm knot-insertion split closed NURBS solids (`RigidNURBSMesher3D`) with conformal shared matrix/inclusion interfaces, physical volume/surface/interface/anchor groups, bidirectional 3D periodicity enforcement, and independent mesh quality verification (`verify_3d_volume_mesh`).
@@ -108,17 +108,17 @@ Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) of cus
 
 ![3D Mixed-Boundary Triaxial NURBS Particles](docs/assets/gallery/nurbs_3d_mixed_boundary.png)
 
-### 6. 3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids (`Void VF = 8%`, 4 voids)
-3-axis `PERIODIC` continuous wavy fiber composite RVE (`DeformableCylinderRVE3D.insert_voids`) with prolate inter-fiber tubular closed-NURBS voids (`VoidShapeDescriptor.inter_fiber_tubular`) that freely overlap and notch/pierce both fibers and matrix. Single-pass OpenCASCADE General Fuse boolean subtraction removes void cavities from all solid phases while preserving perforated `X/Y/Z` periodic boundary nodes and tagging internal cavity walls as `"VoidSurface"`.
+### 6. 3D Periodic Continuous Fibers with Matrix Closed-NURBS Voids (`Void VF = 8%`, 4 voids)
+3-axis `PERIODIC` continuous wavy fiber composite RVE (`DeformableCylinderRVE3D.insert_voids`) with prolate inter-fiber tubular closed-NURBS voids (`VoidShapeDescriptor.inter_fiber_tubular`) that may wrap around and touch fibers while subtracting **only from the matrix** (leaving all fibers completely intact). Single-pass OpenCASCADE General Fuse boolean subtraction removes matrix void cavities while preserving perforated `X/Y/Z` periodic boundary nodes and tagging cavity walls (both matrix walls and exposed bare fiber patches) as `"VoidSurface"`.
 - **Example script:** [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py)
 
-![3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids](docs/assets/gallery/voids_3d_cylinders_periodic.png)
+![3D Periodic Continuous Fibers with Matrix Closed-NURBS Voids](docs/assets/gallery/voids_3d_cylinders_periodic.png)
 
-### 7. 3D Mixed-Boundary NURBS Particles with Coalescing Voids (`Void VF = 10%`, 6 voids)
-Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) populated with irregular NURBS particles and overlapping closed-NURBS voids (`allow_void_overlap=True`, `wall_clearance=None`). Overlapping voids boolean-coalesce into connected multi-lobe pores and open cleanly onto `FINITE` faces, automatically scaled via Halton QMC winding-number secant calibration to hit the target domain porosity (`X/Y` periodic nodes verified).
+### 7. 3D Mixed-Boundary NURBS Particles with Coalescing Matrix Voids (`Void VF = 10%`, 6 voids)
+Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) populated with irregular NURBS particles and overlapping closed-NURBS voids (`allow_void_overlap=True`, `wall_clearance=None`). Overlapping voids boolean-coalesce into connected multi-lobe matrix pores wrapping around intact particles and opening cleanly onto `FINITE` faces, automatically scaled via solid-masked Halton QMC winding-number secant calibration to hit the target matrix porosity (`X/Y` periodic nodes verified).
 - **Example script:** [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py)
 
-![3D Mixed-Boundary NURBS Particles with Coalescing Voids](docs/assets/gallery/voids_3d_nurbs_coalesced.png)
+![3D Mixed-Boundary NURBS Particles with Coalescing Matrix Voids](docs/assets/gallery/voids_3d_nurbs_coalesced.png)
 
 ### 3D Packing-Relaxation Animations
 All 3D packing modes support multi-frame relaxation GIF export via `rve.animate(...)` (or `CylinderPackingRecorder3D`, `NURBSPackingRecorder3D`, `VoidPackingRecorder3D`), capturing progression from initial overlapping placement to converged equilibrium:
@@ -473,11 +473,11 @@ Insert irregular closed-NURBS void cavities into any 3D RVE (`DeformableCylinder
 
 Key void capabilities:
 - **Morphology Presets**: `VoidShapeDescriptor.spherical_pore(...)`, `VoidShapeDescriptor.inter_fiber_tubular(...)`, `VoidShapeDescriptor.inter_ply_pancake(...)`, or custom irregular NURBS parameters.
-- **Overlap & Volume Subtraction**: Voids freely overlap, notch, or pierce fibers and particle inclusions without repulsion, subtracting cleanly from `Matrix` and `Fibers`/`Particles` in a single OpenCASCADE General Fuse pass while keeping nominal pre-void inclusion `vf` intact and reporting effective post-cut fractions (`mesh_result.void_volume_fraction`, `mesh_result.effective_inclusion_vf`, `mesh_result.effective_matrix_vf`).
-- **Non-Overlapping vs. Coalescing Pores**: Set `allow_void_overlap=False` (default) for SO(3) + translation void-void relaxation, or `allow_void_overlap=True` for overlapping voids that boolean-coalesce into connected cavities with automatic Halton QMC winding-number calibration to match target `void_vf`.
+- **Matrix-Only Volume Subtraction**: Voids may touch or wrap around fibers and particle inclusions during placement without repulsion, subtracting **exclusively from the `Matrix`** in a single OpenCASCADE General Fuse pass while keeping `Fibers`, `Particles`, and `Interphase` volumes completely intact and reporting exact post-cut fractions (`mesh_result.void_volume_fraction`, `mesh_result.effective_inclusion_vf`, `mesh_result.effective_matrix_vf`).
+- **Non-Overlapping vs. Coalescing Pores**: Set `allow_void_overlap=False` (default) for SO(3) + translation void-void relaxation, or `allow_void_overlap=True` for overlapping voids that boolean-coalesce into connected matrix cavities with automatic solid-masked Halton QMC winding-number calibration to match target `void_vf`.
 - **Boundary Semantics & Cavity Tagging**: Preserves perforated `PERIODIC` faces (including 3-axis periodic hexagons), opens onto `FINITE` faces by default (`wall_clearance=None`) or stays interior (`wall_clearance >= 0.0`), supports symmetry-plane mirroring (`mirror_across_symmetric=True`), and optionally exports internal cavity walls as a `"VoidSurface"` physical group (`void_surface_group=True`) with local cavity refinement (`void_mesh_size`).
 
-#### 6a. Overlapping Voids in a Periodic 3D Fiber Composite RVE
+#### 6a. Matrix Voids Wrapping Around Intact Fibers in a Periodic 3D Composite RVE
 
 See [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py) and [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py) for complete scripts:
 
@@ -505,7 +505,7 @@ rve.initialize_box_rve(
 )
 rve.solve(min_spacing_ratio=0.06, rigid_mobility=0.25)
 
-# 2. Insert prolate inter-fiber NURBS voids that may overlap fibers & matrix
+# 2. Insert prolate inter-fiber NURBS voids (calibrated to matrix-only porosity; fibers stay intact)
 void_descs = [
     VoidShapeDescriptor.inter_fiber_tubular(equivalent_radius=1.0, elongation=2.2, seed=200 + i)
     for i in range(4)

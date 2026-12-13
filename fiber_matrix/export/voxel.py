@@ -1322,10 +1322,13 @@ class _SceneEvaluator:
                     continue
                 idx = np.flatnonzero(mask)
                 sd_o = _polygon_signed_distance_batch(pts_2d[idx], poly_out)
-                sd_fiber[idx] = np.minimum(sd_fiber[idx], sd_o)
                 if poly_in is not None:
                     sd_i = _polygon_signed_distance_batch(pts_2d[idx], poly_in)
+                    sd_wall = np.maximum(sd_o, -sd_i)
+                    sd_fiber[idx] = np.minimum(sd_fiber[idx], sd_wall)
                     sd_void[idx] = np.minimum(sd_void[idx], sd_i)
+                else:
+                    sd_fiber[idx] = np.minimum(sd_fiber[idx], sd_o)
 
         # 3. 2D Pores
         if self._pores_2d:
@@ -1522,20 +1525,19 @@ class _SceneEvaluator:
     ) -> np.ndarray:
         """Assign each point its exact phase ID following strict precedence:
 
-        ``Void > Fiber / Particle > Interphase (inner -> outer) > Matrix``.
+        ``Fiber / Particle > Interphase (inner -> outer) > Void > Matrix``.
+
+        Voids subtract only from the matrix (leaving solid fibers, particles,
+        and interphases intact; hollow fiber lumens remain ``PHASE_VOID``
+        because ``sd_fiber > 0`` inside the lumen).
         """
         n = sd_void.shape[0]
         pids = np.full(n, PHASE_MATRIX, dtype=np.int32)
         assigned = np.zeros(n, dtype=bool)
 
-        if self.has_void:
-            m = sd_void <= 0.0
-            pids[m] = PHASE_VOID
-            assigned |= m
-
         if self.has_fiber and self.has_particle:
-            in_f = (~assigned) & (sd_fiber <= 0.0)
-            in_p = (~assigned) & (sd_particle <= 0.0)
+            in_f = sd_fiber <= 0.0
+            in_p = sd_particle <= 0.0
             both = in_f & in_p
             only_f = in_f & (~in_p)
             only_p = in_p & (~in_f)
@@ -1548,11 +1550,11 @@ class _SceneEvaluator:
                 pids[b_idx[~prefer_f]] = PHASE_PARTICLE
             assigned |= in_f | in_p
         elif self.has_fiber:
-            m = (~assigned) & (sd_fiber <= 0.0)
+            m = sd_fiber <= 0.0
             pids[m] = PHASE_FIBER
             assigned |= m
         elif self.has_particle:
-            m = (~assigned) & (sd_particle <= 0.0)
+            m = sd_particle <= 0.0
             pids[m] = PHASE_PARTICLE
             assigned |= m
 
@@ -1560,6 +1562,12 @@ class _SceneEvaluator:
         for (coat_pid, _), sd_c in zip(self.coating_layers, sd_coats):
             m = (~assigned) & (sd_c <= 0.0)
             pids[m] = coat_pid
+            assigned |= m
+
+        # Voids carve only the remaining matrix
+        if self.has_void:
+            m = (~assigned) & (sd_void <= 0.0)
+            pids[m] = PHASE_VOID
             assigned |= m
 
         return pids

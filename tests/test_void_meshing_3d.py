@@ -99,9 +99,10 @@ class TestConformingVoidMeshing3D:
         )
         q = verify_3d_volume_mesh(m_res.msh_path, rve.domain, check_periodicity=True)
         assert q.passed and q.conformal_interface and q.periodicity_passed
-        # Both fiber and matrix volumes should be reduced below their pre-void values
-        assert m_res.effective_inclusion_vf < 0.20
+        # Voids subtract ONLY from the Matrix — fibers stay intact while matrix decreases
+        assert abs(m_res.effective_inclusion_vf - 0.20) < 0.015
         assert m_res.void_volume_fraction > 0.05
+        assert m_res.effective_matrix_vf < 0.76
         assert max(q.periodic_max_discrepancies.values()) < 1e-5 * float(np.linalg.norm(rve.domain.dims))
 
     def test_nurbs_particles_with_coalescing_voids_and_nonuniform_sizing(self, tmp_path):
@@ -143,6 +144,8 @@ class TestConformingVoidMeshing3D:
         q = verify_3d_volume_mesh(m_res.msh_path, rve.domain, check_periodicity=True)
         assert q.passed and q.periodicity_passed
         assert q.void_surface_face_count > 0
+        # Particles remain intact; voids carve matrix only
+        assert abs(m_res.effective_inclusion_vf - 0.14) < 0.015
 
     def test_extruded_fiber_rve_3d_with_voids_rect_and_hexagonal(self, tmp_path):
         # 1. Rectangular extruded FiberRVE + voids (verify recombine_prisms=True raises)
@@ -179,6 +182,7 @@ class TestConformingVoidMeshing3D:
         )
         assert q_rect.passed and q_rect.periodicity_passed
         assert abs(m_rect.void_volume_fraction - 0.08) < 0.025
+        assert abs(m_rect.effective_inclusion_vf - 0.35) < 0.015
 
         # 2. Regular hexagonal 3-axis periodic extruded FiberRVE + voids
         hex_rve = FiberRVE()

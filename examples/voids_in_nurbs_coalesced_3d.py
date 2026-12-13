@@ -1,10 +1,11 @@
-"""3D Mixed-Boundary Irregular NURBS Particles with Coalescing Closed-NURBS Voids.
+"""3D Mixed-Boundary Irregular NURBS Particles with Coalescing Matrix Voids.
 
 Generates a mixed-boundary 3D RVE (PERIODIC in x/y, FINITE top/bottom walls in z)
 populated with irregular closed-NURBS particles, inserts overlapping closed-NURBS
-voids (`allow_void_overlap=True`) calibrated via Halton QMC winding-number search
-to achieve target porosity (`void_vf=0.10`), subtracts coalesced cavities from both
-particles and matrix, and exports static figures into ``examples/output/``.
+voids (`allow_void_overlap=True`) calibrated via solid-masked Halton QMC
+winding-number search to achieve target matrix porosity (`void_vf=0.10`),
+subtracts coalesced cavities from the matrix only (keeping all particles intact),
+and exports static figures into ``examples/output/``.
 
 Run from the repository root:
     LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/voids_in_nurbs_coalesced_3d.py
@@ -73,6 +74,7 @@ def main() -> None:
         wall_clearance=None,
         target_void_vf=0.10,
         vf_tol=0.02,
+        solid_occupancy_fn=rve.solid_occupancy_fn(),
     )
     assert void_res.converged and void_rep.passed
 

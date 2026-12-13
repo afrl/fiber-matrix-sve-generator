@@ -1,10 +1,11 @@
-"""3D Periodic Continuous Deformable Cylinders with Overlapping Closed-NURBS Voids.
+"""3D Periodic Continuous Deformable Cylinders with Matrix-Only Closed-NURBS Voids.
 
 Generates a 3-axis periodic 3D continuous wavy fiber composite RVE, inserts
-prolate inter-fiber closed-NURBS void cavities that overlap fibers and matrix,
-subtracts the voids via unified OpenCASCADE General Fuse boolean fragmentation,
-verifies 3-axis perforated periodic node correspondence and volume conservation,
-and exports static microstructure + cutaway mesh figures into ``examples/output/``.
+prolate inter-fiber closed-NURBS void cavities that may touch/wrap around fibers,
+subtracts the voids from the Matrix only via unified OpenCASCADE General Fuse
+boolean fragmentation (keeping all fibers completely intact), verifies 3-axis
+perforated periodic node correspondence and volume conservation, and exports
+static microstructure + cutaway mesh figures into ``examples/output/``.
 
 Run from the repository root:
     LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/voids_in_cylinders_periodic_3d.py
@@ -77,6 +78,7 @@ def main() -> None:
         allow_void_overlap=False,
         min_gap=0.05 * 2.0 * avg_vr,
         target_void_vf=0.08,
+        solid_occupancy_fn=rve.solid_occupancy_fn(),
     )
     assert void_res.converged and void_rep.passed
 

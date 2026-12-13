@@ -812,6 +812,7 @@ def main() -> None:
             allow_void_overlap=False,
             min_gap=0.05 * 2.0 * avg_vr_v1,
             target_void_vf=0.08,
+            solid_occupancy_fn=rve_v1.solid_occupancy_fn(),
         )
         assert res_v1_void.converged and vrep_v1_void.passed, f"Void-cylinders voids failed: {res_v1_void}, {vrep_v1_void}"
 
@@ -833,8 +834,8 @@ def main() -> None:
             result=res_v1_cyl,
             mesh_data=mdata_v1,
             quality=qual_v1,
-            title="3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids",
-            subtitle="3-axis periodic wavy fibers notched/pierced by tubular inter-fiber voids (Void VF = 8%, 4 voids)",
+            title="3D Periodic Continuous Fibers with Matrix Closed-NURBS Voids",
+            subtitle="3-axis periodic wavy fibers intact with tubular inter-fiber matrix voids (Void VF = 8%, 4 voids)",
             color_by="deflection",
             cmap="viridis",
             show_centerlines=False,
@@ -873,6 +874,7 @@ def main() -> None:
             wall_clearance=None,
             target_void_vf=0.10,
             vf_tol=0.02,
+            solid_occupancy_fn=rve_v2.solid_occupancy_fn(),
         )
         assert res_v2_void.converged and vrep_v2_void.passed, f"Void-NURBS voids failed: {res_v2_void}, {vrep_v2_void}"
 
@@ -894,8 +896,8 @@ def main() -> None:
             result=res_v2_p,
             mesh_data=mdata_v2,
             quality=qual_v2,
-            title="3D Mixed-Boundary NURBS Particles with Coalescing Voids",
-            subtitle="X/Y periodic + finite Z walls with overlapping voids calibrated via Halton QMC (Void VF = 10%, 6 voids)",
+            title="3D Mixed-Boundary NURBS Particles with Coalescing Matrix Voids",
+            subtitle="X/Y periodic + finite Z walls with particles intact and coalesced matrix voids calibrated via QMC (Void VF = 10%)",
             color_by="sphericity",
             cmap="turbo",
             inclusion_color="#ea580c",

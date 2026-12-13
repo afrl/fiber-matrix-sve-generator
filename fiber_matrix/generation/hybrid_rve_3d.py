@@ -2081,15 +2081,22 @@ class HybridRVE3D:
     ) -> VoidInsertionResult:
         """Insert 3D closed-NURBS voids into the hybrid RVE.
 
-        When ``avoid_inclusions=False`` (default), voids are inserted host-independently
-        and subtracted from both matrix and inclusions at mesh time (matching existing
-        3D RVE conventions). When ``avoid_inclusions=True``, voids are placed and
-        relaxed in matrix pockets to avoid overlapping fibers and particles.
+        When ``avoid_inclusions=False`` (default), voids are inserted without
+        inclusion repulsion and subtracted only from the matrix at mesh time
+        (keeping fibers and particles intact). When ``avoid_inclusions=True``,
+        voids are placed and relaxed in matrix pockets to avoid overlapping
+        fibers and particles.
         """
         if self.domain is None:
             raise ValueError("Call initialize_box_rve() before insert_voids().")
 
         if not avoid_inclusions or (not self.cylinders and not self.particles):
+            from fiber_matrix.generation.void_insertion_3d import build_solid_occupancy_fn
+
+            if "solid_occupancy_fn" not in kwargs and (self.cylinders or self.particles):
+                kwargs["solid_occupancy_fn"] = build_solid_occupancy_fn(
+                    self.domain, cylinders=self.cylinders, particles=self.particles
+                )
             res = insert_voids_in_domain(
                 domain=self.domain,
                 num_voids=num_voids,

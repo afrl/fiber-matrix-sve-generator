@@ -965,11 +965,18 @@ class FiberRVE:
             else (float(self.rve_dims[0]) if self.rve_dims else 1.0)
         )
         from .models.void_3d import PrismDomain3D
-        from .generation.void_insertion_3d import insert_voids_in_domain
+        from .generation.void_insertion_3d import (
+            build_solid_occupancy_fn,
+            insert_voids_in_domain,
+        )
 
         prism = PrismDomain3D(
             self.boundaries, eff_thickness, periodic_z=bool(periodic_z)
         )
+        if "solid_occupancy_fn" not in kwargs and self.fibers:
+            kwargs["solid_occupancy_fn"] = build_solid_occupancy_fn(
+                prism, fibers_2d=self.fibers, coating=self.coating
+            )
         result = insert_voids_in_domain(
             domain=prism,
             num_voids=num_voids,

@@ -278,10 +278,19 @@ class HybridMesher3D(DeformableCylinderMesher3D):
             )
             discarded_sliver_count = sliver_f + sliver_p + sliver_v
 
-            # 4. Unified General Fuse fragmentation across box + fibers + particles + voids
+            # Trim voids by intact fibers and particles before General Fuse so voids
+            # carve Matrix only and never create grazing internal slivers inside inclusions.
+            solid_tools = clipped_fibers + clipped_particles
+            if clipped_voids and solid_tools:
+                clipped_voids, sliver_vcut = self._trim_voids_by_solids(
+                    clipped_voids, solid_tools, sliver_tol
+                )
+                discarded_sliver_count += sliver_vcut
+
+            # 4. Unified General Fuse fragmentation across box + fibers + particles + matrix-only voids
             n_fib = len(clipped_fibers)
             n_part = len(clipped_particles)
-            all_tools = clipped_fibers + clipped_particles + clipped_voids
+            all_tools = solid_tools + clipped_voids
             has_voids_cut = len(clipped_voids) > 0
 
             if all_tools:
@@ -303,12 +312,14 @@ class HybridMesher3D(DeformableCylinderMesher3D):
                     for dt in mapped
                     if dt[0] == 3
                 }
-                void_vol_tags = {
+                raw_void_tags = {
                     dt[1]
                     for mapped in out_map[1 + n_fib + n_part :]
                     for dt in mapped
                     if dt[0] == 3
                 }
+                # Voids subtract ONLY from the Matrix — fibers and particles stay intact.
+                void_vol_tags = raw_void_tags - raw_fiber_tags - raw_particle_tags
 
                 # Filter degenerate slivers created by near-tangent cuts
                 surviving = (box_vol_tags | raw_fiber_tags | raw_particle_tags) - void_vol_tags

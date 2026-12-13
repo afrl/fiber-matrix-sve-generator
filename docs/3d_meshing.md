@@ -88,7 +88,7 @@ Set `uniform_mesh=False` to enable separate sizing controls:
 
 ## 3D Closed-NURBS Void Subtraction
 
-Closed irregular NURBS voids (`VoidShapeDescriptor`, `RigidNURBSVoid3D`) can be inserted into `DeformableCylinderRVE3D` (`rve.insert_voids(...)`), `RigidNURBSPackingRVE3D` (`rve.insert_voids(...)`), extruded `FiberRVE` (`rve.insert_voids_3d(...)`), or standalone `VoidPackingRVE3D`. Voids freely overlap fibers and inclusions, subtract from both `Matrix` and `Fibers`/`Particles` via unified OpenCASCADE General Fuse fragmentation, preserve perforated 3D periodicity across periodic faces, and optionally tag cavity walls with `void_surface_group=True` (`VoidSurface`).
+Closed irregular NURBS voids (`VoidShapeDescriptor`, `RigidNURBSVoid3D`) can be inserted into `DeformableCylinderRVE3D` (`rve.insert_voids(...)`), `RigidNURBSPackingRVE3D` (`rve.insert_voids(...)`), extruded `FiberRVE` (`rve.insert_voids_3d(...)`), or standalone `VoidPackingRVE3D`. Voids may overlap fibers and inclusions during placement while subtracting exclusively from the `Matrix` via unified OpenCASCADE General Fuse fragmentation (keeping `Fibers`, `Particles`, and `Interphase` volumes intact), preserve perforated 3D periodicity across periodic faces, and optionally tag cavity walls with `void_surface_group=True` (`VoidSurface`).
 
 ## Fixed Distribution Workflow
 

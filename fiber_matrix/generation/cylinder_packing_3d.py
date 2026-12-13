@@ -1562,16 +1562,29 @@ class DeformableCylinderRVE3D:
         self.last_result = result
         return result
 
+    def solid_occupancy_fn(self) -> Any:
+        """Return a vectorized predicate for points inside this RVE's fibers (and coatings)."""
+        if self.domain is None:
+            raise ValueError("Call initialize_box_rve() before solid_occupancy_fn().")
+        from fiber_matrix.generation.void_insertion_3d import build_solid_occupancy_fn
+
+        return build_solid_occupancy_fn(
+            self.domain, cylinders=self.cylinders, coating=self.coating
+        )
+
     def insert_voids(
         self,
         num_voids: int,
         void_vf: Optional[float] = 0.05,
         **kwargs: Any,
     ) -> Any:
-        """Insert 3D closed-NURBS voids into the initialized RVE (overlapping cylinders freely)."""
+        """Insert 3D closed-NURBS voids into the initialized RVE (subtracting from Matrix only)."""
         if self.domain is None:
             raise ValueError("Call initialize_box_rve() before insert_voids().")
         from fiber_matrix.generation.void_insertion_3d import insert_voids_in_domain
+
+        if "solid_occupancy_fn" not in kwargs and self.cylinders:
+            kwargs["solid_occupancy_fn"] = self.solid_occupancy_fn()
 
         result = insert_voids_in_domain(
             domain=self.domain,

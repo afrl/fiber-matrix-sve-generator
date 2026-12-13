@@ -711,7 +711,13 @@ class _BasePackingMesher3D:
             discarded_sliver_count = sliver_inc + sliver_coat + sliver_void
 
             flat_clipped_layers = [dt for _, c_l in clipped_layers for dt in c_l]
-            all_tools = clipped_inc_3d + flat_clipped_layers + clipped_void_3d
+            solid_tools = clipped_inc_3d + flat_clipped_layers
+            if clipped_void_3d and solid_tools:
+                clipped_void_3d, sliver_vcut = self._trim_voids_by_solids(
+                    clipped_void_3d, solid_tools, sliver_tol
+                )
+                discarded_sliver_count += sliver_vcut
+            all_tools = solid_tools + clipped_void_3d
             has_voids_cut = len(clipped_void_3d) > 0
             interphase_vol_groups: Dict[str, List[int]] = {}
             if all_tools:
@@ -745,13 +751,16 @@ class _BasePackingMesher3D:
                     cursor += n_l
                     raw_layer_tag_sets.append((layer_name, l_tags))
 
-                void_vol_tags = {
+                raw_void_tags = {
                     dt[1] for mapped in out_map[cursor:] for dt in mapped if dt[0] == 3
                 }
 
                 all_layer_union: Set[int] = set()
                 for _, l_tags in raw_layer_tag_sets:
                     all_layer_union.update(l_tags)
+
+                # Voids subtract ONLY from the Matrix — inclusions and interphases stay intact.
+                void_vol_tags = raw_void_tags - raw_inc_tags - all_layer_union
 
                 # Filter any degenerate solid slivers created by near-tangent void/inclusion cuts
                 surviving_candidates = (box_vol_tags | raw_inc_tags | all_layer_union) - void_vol_tags
@@ -1033,6 +1042,37 @@ class _BasePackingMesher3D:
             )
 
         return mesh_result
+
+    @staticmethod
+    def _trim_voids_by_solids(
+        void_solids: List[Tuple[int, int]],
+        solid_tools: List[Tuple[int, int]],
+        sliver_tol: float,
+    ) -> Tuple[List[Tuple[int, int]], int]:
+        """Subtract solid inclusions/interphases from clipped voids before fragmentation.
+
+        Ensures voids only carve the Matrix and never create internal grazing sliver
+        volumes inside intact fibers, particles, or coatings.
+        """
+        if not void_solids or not solid_tools:
+            return void_solids, 0
+        cut_out, _ = gmsh.model.occ.cut(
+            list(void_solids),
+            list(solid_tools),
+            removeObject=True,
+            removeTool=False,
+        )
+        kept: List[Tuple[int, int]] = []
+        discarded = 0
+        for dt in cut_out:
+            if dt[0] != 3:
+                continue
+            if abs(float(gmsh.model.occ.getMass(3, dt[1]))) <= sliver_tol:
+                gmsh.model.occ.remove([dt], recursive=True)
+                discarded += 1
+            else:
+                kept.append((3, int(dt[1])))
+        return kept, discarded
 
     @staticmethod
     def _clip_solids_to_domain(

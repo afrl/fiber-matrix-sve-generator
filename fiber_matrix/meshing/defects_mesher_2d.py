@@ -503,6 +503,26 @@ class DefectsMesher2D:
             clipped_fibers = _clip_faces(fiber_disks)
             clipped_layers = [_clip_faces(lt) for lt in coating_layer_disks]
             clipped_pores = _clip_faces(pore_faces)
+            solid_2d_tools = list(clipped_fibers)
+            for cl in clipped_layers:
+                solid_2d_tools.extend(cl)
+            if clipped_pores and solid_2d_tools:
+                cut_p, _ = gmsh.model.occ.cut(
+                    list(clipped_pores),
+                    solid_2d_tools,
+                    removeObject=True,
+                    removeTool=False,
+                )
+                area_sliver_tol = 1e-12
+                trimmed_pores: List[Tuple[int, int]] = []
+                for dt in cut_p:
+                    if dt[0] != 2:
+                        continue
+                    if abs(float(gmsh.model.occ.getMass(2, dt[1]))) <= area_sliver_tol:
+                        gmsh.model.occ.remove([dt], recursive=True)
+                    else:
+                        trimmed_pores.append((2, int(dt[1])))
+                clipped_pores = trimmed_pores
 
             # 6. Unified OCC fragmentation of RVE + fibers + coatings + pores + microcracks + debond vertices
             all_tools: List[Tuple[int, int]] = list(clipped_fibers)
@@ -561,14 +581,20 @@ class DefectsMesher2D:
                 cursor += len(cl)
                 raw_layer_tags.append(s_k)
 
-            pore_surface_tags: Set[int] = set()
+            raw_pore_tags: Set[int] = set()
             for i in range(len(clipped_pores)):
                 for dt in out_dimtags_map[cursor + i]:
                     if dt[0] == 2:
-                        pore_surface_tags.add(int(dt[1]))
+                        raw_pore_tags.add(int(dt[1]))
             cursor += len(clipped_pores)
 
-            # Remove pore cavity faces; identify internal pore wall curves for "VoidBoundary"
+            # Pores subtract ONLY from the Matrix — fibers and interphases stay intact.
+            all_raw_layer_tags: Set[int] = set()
+            for s_k in raw_layer_tags:
+                all_raw_layer_tags.update(s_k)
+            pore_surface_tags: Set[int] = raw_pore_tags - raw_fiber_tags - all_raw_layer_tags
+
+            # Remove matrix-only pore cavity faces; identify internal pore wall curves for "VoidBoundary"
             surviving_rve_tags = rve_2d_tags - pore_surface_tags
             void_wall_curves: List[int] = []
             if pore_surface_tags:
@@ -599,7 +625,7 @@ class DefectsMesher2D:
                 )
                 gmsh.model.occ.synchronize()
 
-            # Priority: Pores (removed) > Fibers > Interphase layers (1..K) > Matrix
+            # Priority: Fibers > Interphase layers (1..K) > Pores (removed from Matrix only) > Matrix
             final_fiber_tags = sorted((raw_fiber_tags & surviving_rve_tags))
             claimed_tags: Set[int] = set(final_fiber_tags)
             interphase_group_tags: Dict[str, List[int]] = {}

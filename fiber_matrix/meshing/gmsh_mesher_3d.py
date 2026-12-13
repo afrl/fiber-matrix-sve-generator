@@ -1732,9 +1732,14 @@ class GmshMesher3D:
         clipped_void_3d, _ = helper._clip_solids_to_domain(void_vols, outer_vols, sliver_tol)
         gmsh.model.occ.remove(outer_vols + [(2, outer_face)], recursive=True)
 
-        # 4. Single-pass General Fuse across [raw_mat, raw_fib, raw_inter...] and clipped_void_3d
+        # 4. Pre-trim voids by intact fibers/interphases, then General Fuse across prism + voids
         inter_group_order = list(raw_inter_vols.keys())
         inter_flat = [v for gn in inter_group_order for v in raw_inter_vols[gn]]
+        solid_inc_dts = [(3, v) for v in raw_fib_vols + inter_flat]
+        if clipped_void_3d and solid_inc_dts:
+            clipped_void_3d, _ = helper._trim_voids_by_solids(
+                clipped_void_3d, solid_inc_dts, sliver_tol
+            )
         prism_objs = [(3, v) for v in raw_mat_vols + raw_fib_vols + inter_flat]
         inter_vol_groups: Dict[str, List[int]] = {}
         if clipped_void_3d:
@@ -1759,12 +1764,14 @@ class GmshMesher3D:
                 }
                 cur3 += n_g
                 raw_inter_mapped.append((gn, g_set))
-            void_vol_tags = {
+            raw_void_tags = {
                 dt[1] for mapped in out_map_3d[cur3:] for dt in mapped if dt[0] == 3
             }
             all_inter_m = set()
             for _, g_set in raw_inter_mapped:
                 all_inter_m.update(g_set)
+            # Voids subtract ONLY from the Matrix — fibers and interphases stay intact.
+            void_vol_tags = raw_void_tags - fib_mapped - all_inter_m
             for vtag in list((mat_mapped | fib_mapped | all_inter_m) - void_vol_tags):
                 if abs(float(gmsh.model.occ.getMass(3, vtag))) <= sliver_tol:
                     void_vol_tags.add(vtag)

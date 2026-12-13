@@ -2,7 +2,8 @@
 
 Supports:
 - Host-independent void insertion into :class:`BoxDomain3D` and :class:`PrismDomain3D`
-  (overlapping fibers and particle inclusions freely and subtracting at mesh time).
+  (voids may overlap fibers and particle inclusions during placement, subtracting
+  only from the matrix at mesh time while keeping fibers/particles intact).
 - Configurable void-to-void interaction:
   - ``allow_void_overlap=False`` (default): resolves void-void, self-periodic, and
     configured boundary contacts via :class:`RigidNURBSPackingSolver3D`.
@@ -24,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
@@ -139,6 +140,193 @@ def expand_symmetric_mirror_voids(
     return expanded
 
 
+def build_solid_occupancy_fn(
+    domain: Domain3DLike,
+    *,
+    cylinders: Optional[Sequence[Any]] = None,
+    particles: Optional[Sequence[Any]] = None,
+    fibers_2d: Optional[Sequence[Any]] = None,
+    coating: Optional[Any] = None,
+) -> Optional[Callable[[np.ndarray], np.ndarray]]:
+    """Build a vectorized predicate ``mask = fn(q_pts)`` identifying solid inclusion/coating points.
+
+    Voids subtract only from the matrix, so QMC porosity estimation and calibration
+    exclude points lying inside intact fibers, rigid particles, or their interphases.
+    """
+    cyl_list = list(cylinders) if cylinders else []
+    part_list = list(particles) if particles else []
+    fib2_list = list(fibers_2d) if fibers_2d else []
+    if not cyl_list and not part_list and not fib2_list:
+        return None
+
+    coat_t = float(coating.total_thickness) if coating is not None else 0.0
+
+    # Precompute 3D cylinder polyline segments across periodic shifts
+    cyl_entries: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for cyl in cyl_list:
+        r_eff = float(cyl.radius) + coat_t
+        wmid = domain.wrap_point(cyl.midpoint)
+        bshift = wmid - cyl.midpoint
+        if getattr(cyl, "continuous", False):
+            z_per = bool(domain.periodic_axes[2])
+            pad_s = min(0.45 * float(cyl.length), 1.5 * r_eff)
+            pts_ext, _ = cyl.get_extended_centerline_points_and_tangents(
+                pad_s, 25, z_periodic=z_per
+            )
+            pts_w = pts_ext + bshift[np.newaxis, :]
+            amin = pts_w.min(axis=0) - r_eff
+            amax = pts_w.max(axis=0) + r_eff
+            raw_sh = domain.get_relevant_periodic_shifts(
+                amin, amax, margin=0.1 * r_eff, include_zero=True
+            )
+            z_eps = 1e-12 * float(domain.dims[2])
+            shifts = [sh for sh in raw_sh if abs(float(sh[2])) <= z_eps]
+        else:
+            s_vals = np.linspace(0.0, float(cyl.length), 21, dtype=np.float64)
+            pts_w = cyl.get_centerline_points(s_vals) + bshift[np.newaxis, :]
+            amin, amax = cyl.get_aabb(shift=bshift)
+            amin = amin - coat_t
+            amax = amax + coat_t
+            shifts = domain.get_relevant_periodic_shifts(
+                amin, amax, margin=0.1 * r_eff, include_zero=True
+            )
+        for sh in shifts:
+            p_sh = pts_w + sh[np.newaxis, :]
+            seg_a = p_sh[:-1]
+            seg_ab = p_sh[1:] - seg_a
+            bmin = p_sh.min(axis=0) - r_eff
+            bmax = p_sh.max(axis=0) + r_eff
+            cyl_entries.append((seg_a, seg_ab, bmin, bmax, r_eff * r_eff))
+
+    # Precompute 3D rigid NURBS particles across periodic shifts
+    part_entries: List[
+        Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]
+    ] = []
+    for p in part_list:
+        shape = p.shape
+        if coat_t > 0.0:
+            from fiber_matrix.models.coating import offset_nurbs_shape_by_thickness
+
+            shape = offset_nurbs_shape_by_thickness(shape, coat_t)
+        lverts, ltris, _ = shape.tessellate(num_u=18, num_v=26)
+        lmin = np.min(lverts, axis=0)
+        lmax = np.max(lverts, axis=0)
+        metrics = shape.compute_shape_metrics()
+        r_in_sq = (0.72 * float(metrics.radius_min)) ** 2
+        r_out_sq = float(shape.control_bounding_radius) ** 2
+        wpos = domain.wrap_point(p.position)
+        bshift = wpos - p.position
+        amin, amax = p.get_world_aabb(shift=bshift)
+        if coat_t > 0.0:
+            amin = amin - coat_t
+            amax = amax + coat_t
+        shifts = domain.get_relevant_periodic_shifts(
+            amin, amax, margin=0.1 * float(shape.control_bounding_radius), include_zero=True
+        )
+        R = p.rotation_matrix()
+        for sh in shifts:
+            part_entries.append(
+                (wpos + sh, R, lverts, ltris, lmin, lmax, r_in_sq, r_out_sq)
+            )
+
+    # Precompute 2D extruded circular fibers across 2D periodic shifts
+    fib2_centers: List[Tuple[float, float, float]] = []
+    if fib2_list:
+        z_mid = 0.5 * (float(domain.origin[2]) + float(domain.max_corner[2]))
+        for f in fib2_list:
+            r_eff = float(f.radius) + coat_t
+            c3 = np.array([float(f.center[0]), float(f.center[1]), z_mid], dtype=np.float64)
+            amin = c3 - np.array([r_eff, r_eff, 0.1], dtype=np.float64)
+            amax = c3 + np.array([r_eff, r_eff, 0.1], dtype=np.float64)
+            raw_sh = domain.get_relevant_periodic_shifts(
+                amin, amax, margin=0.1 * r_eff, include_zero=True
+            )
+            z_eps = 1e-12 * max(float(domain.dims[2]), 1.0)
+            seen_xy: Set[Tuple[float, float]] = set()
+            for sh in raw_sh:
+                if abs(float(sh[2])) > z_eps:
+                    continue
+                cx = float(f.center[0] + sh[0])
+                cy = float(f.center[1] + sh[1])
+                key = (round(cx, 9), round(cy, 9))
+                if key not in seen_xy:
+                    seen_xy.add(key)
+                    fib2_centers.append((cx, cy, r_eff * r_eff))
+
+    def _occupancy(q_pts: np.ndarray) -> np.ndarray:
+        q = np.asarray(q_pts, dtype=np.float64)
+        n = q.shape[0]
+        occ = np.zeros(n, dtype=bool)
+        if n == 0:
+            return occ
+
+        if fib2_centers:
+            qx = q[:, 0]
+            qy = q[:, 1]
+            for cx, cy, r2 in fib2_centers:
+                rem = ~occ
+                if not np.any(rem):
+                    break
+                dx = qx[rem] - cx
+                dy = qy[rem] - cy
+                hit = (dx * dx + dy * dy) <= r2
+                if np.any(hit):
+                    occ[np.flatnonzero(rem)[hit]] = True
+
+        for seg_a, seg_ab, bmin, bmax, r2 in cyl_entries:
+            rem_idx = np.flatnonzero(~occ)
+            if len(rem_idx) == 0:
+                break
+            q_rem = q[rem_idx]
+            in_box = np.all((q_rem >= bmin) & (q_rem <= bmax), axis=1)
+            if not np.any(in_box):
+                continue
+            sub_idx = rem_idx[in_box]
+            qp = q_rem[in_box]  # (M, 3)
+            # Vectorized point-to-polyline squared distance
+            ab_len2 = np.maximum(np.einsum("ij,ij->i", seg_ab, seg_ab), 1e-30)  # (S,)
+            diff = qp[:, np.newaxis, :] - seg_a[np.newaxis, :, :]  # (M, S, 3)
+            t = np.einsum("msj,sj->ms", diff, seg_ab) / ab_len2[np.newaxis, :]
+            t = np.clip(t, 0.0, 1.0)
+            proj = seg_a[np.newaxis, :, :] + t[:, :, np.newaxis] * seg_ab[np.newaxis, :, :]
+            d2 = np.min(np.sum((qp[:, np.newaxis, :] - proj) ** 2, axis=2), axis=1)
+            hit = d2 <= r2
+            if np.any(hit):
+                occ[sub_idx[hit]] = True
+
+        for center_w, R, lverts, ltris, lmin, lmax, r_in_sq, r_out_sq in part_entries:
+            rem_idx = np.flatnonzero(~occ)
+            if len(rem_idx) == 0:
+                break
+            q_rem = q[rem_idx]
+            diff = q_rem - center_w[np.newaxis, :]
+            d2 = np.einsum("ij,ij->i", diff, diff)
+            sph_mask = d2 <= r_out_sq
+            if not np.any(sph_mask):
+                continue
+            sub_idx = rem_idx[sph_mask]
+            diff_sub = diff[sph_mask]
+            d2_sub = d2[sph_mask]
+            fast_in = d2_sub <= r_in_sq
+            if np.any(fast_in):
+                occ[sub_idx[fast_in]] = True
+            need_exact = ~fast_in
+            if not np.any(need_exact):
+                continue
+            exact_idx = sub_idx[need_exact]
+            y_loc = diff_sub[need_exact] @ R
+            in_lbox = np.all((y_loc >= lmin) & (y_loc <= lmax), axis=1)
+            if not np.any(in_lbox):
+                continue
+            box_idx = exact_idx[in_lbox]
+            wn = generalized_winding_number(y_loc[in_lbox], lverts, ltris)
+            occ[box_idx[wn > 0.5]] = True
+
+        return occ
+
+    return _occupancy
+
+
 class _VoidUnionEvaluator:
     """Fast vectorized evaluator of clipped void-union porosity ``phi(alpha)`` inside ``domain``."""
 
@@ -150,10 +338,16 @@ class _VoidUnionEvaluator:
         mirror_across_symmetric: bool = False,
         num_qmc_points: int = 8192,
         tess_grid: Tuple[int, int] = (20, 30),
+        solid_occupancy_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
     ) -> None:
         self.domain = domain
         self.q_pts = sample_domain_qmc_points(domain, int(num_qmc_points))
         self.n_q = len(self.q_pts)
+        self.solid_mask = (
+            np.asarray(solid_occupancy_fn(self.q_pts), dtype=bool)
+            if (solid_occupancy_fn is not None and self.n_q > 0)
+            else np.zeros(self.n_q, dtype=bool)
+        )
 
         active_voids = expand_symmetric_mirror_voids(
             voids, domain, mirror_across_symmetric=mirror_across_symmetric
@@ -202,16 +396,18 @@ class _VoidUnionEvaluator:
         self._instances = instances
 
     def evaluate(self, alpha: float) -> float:
-        """Return estimated clipped union volume fraction for uniform linear scale ``alpha``."""
+        """Return estimated matrix-only clipped union volume fraction for uniform linear scale ``alpha``."""
         if self.n_q == 0 or not self._instances or alpha <= 0.0:
             return 0.0
 
         s = float(alpha)
         inside = np.zeros(self.n_q, dtype=bool)
+        # Points inside intact solid inclusions/coatings cannot become void
+        blocked = self.solid_mask
         q = self.q_pts
 
         for center_w, R, lverts, ltris, lmin, lmax, r_in_safe, r_out in self._instances:
-            rem_idx = np.flatnonzero(~inside)
+            rem_idx = np.flatnonzero((~inside) & (~blocked))
             if len(rem_idx) == 0:
                 break
 
@@ -257,8 +453,9 @@ def estimate_void_volume_fraction(
     *,
     mirror_across_symmetric: bool = False,
     num_qmc_points: int = 8192,
+    solid_occupancy_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> float:
-    """Estimate the clipped boolean-union void volume fraction inside ``domain``."""
+    """Estimate the clipped boolean-union matrix-only void volume fraction inside ``domain``."""
     if not voids:
         return 0.0
     evaluator = _VoidUnionEvaluator(
@@ -266,6 +463,7 @@ def estimate_void_volume_fraction(
         domain,
         mirror_across_symmetric=mirror_across_symmetric,
         num_qmc_points=num_qmc_points,
+        solid_occupancy_fn=solid_occupancy_fn,
     )
     return evaluator.evaluate(1.0)
 
@@ -374,6 +572,7 @@ def insert_voids_in_domain(
     tol: Optional[float] = None,
     seed: Optional[int] = None,
     iteration_callback: Optional[Callable[[int, float, float], None]] = None,
+    solid_occupancy_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> VoidInsertionResult:
     """Generate, place, optionally relax, and porosity-calibrate 3D closed-NURBS voids.
 
@@ -595,7 +794,8 @@ def insert_voids_in_domain(
     # 4. Calibrate clipped boolean-union porosity against target void_vf when requested
     scale_applied = 1.0
     strictly_disjoint_interior = (
-        (not allow_void_overlap)
+        solid_occupancy_fn is None
+        and (not allow_void_overlap)
         and converged
         and (not eff_mirror)
         and _voids_strictly_interior_on_non_periodic(voids, domain)
@@ -610,6 +810,7 @@ def insert_voids_in_domain(
             domain,
             mirror_across_symmetric=eff_mirror,
             num_qmc_points=num_qmc_points,
+            solid_occupancy_fn=solid_occupancy_fn,
         )
         phi_1 = evaluator.evaluate(1.0)
         if phi_1 > 1e-6 and abs(phi_1 - target) > max(2.5e-3, 0.02 * target):
@@ -702,6 +903,7 @@ def insert_voids_in_domain(
             domain,
             mirror_across_symmetric=eff_mirror,
             num_qmc_points=num_qmc_points,
+            solid_occupancy_fn=solid_occupancy_fn,
         )
     else:
         est_vf = estimate_void_volume_fraction(
@@ -709,6 +911,7 @@ def insert_voids_in_domain(
             domain,
             mirror_across_symmetric=eff_mirror,
             num_qmc_points=num_qmc_points,
+            solid_occupancy_fn=solid_occupancy_fn,
         )
 
     nom_sum_vf = float(sum(v.shape.compute_shape_metrics().volume for v in voids)) / domain.volume
@@ -741,6 +944,7 @@ def verify_void_configuration(
     num_u: int = 24,
     num_v: int = 36,
     tol: Optional[float] = None,
+    solid_occupancy_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> VoidVerificationReport:
     """Independently verify a 3D closed-NURBS void configuration."""
     v_list = list(voids)
@@ -836,6 +1040,7 @@ def verify_void_configuration(
         domain,
         mirror_across_symmetric=mirror_across_symmetric,
         num_qmc_points=8192,
+        solid_occupancy_fn=solid_occupancy_fn,
     )
     vf_ok = (
         True
