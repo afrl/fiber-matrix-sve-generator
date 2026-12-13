@@ -1334,20 +1334,67 @@ class _BasePackingMesher3D:
         master_tags: Sequence[int],
         trans_mat: Sequence[float],
     ) -> None:
-        """Call ``gmsh.model.mesh.setPeriodic`` with fallback for OCC 1e-7 BRep precision."""
+        """Call ``gmsh.model.mesh.setPeriodic`` with OCC precision & lens-curve fallback."""
         try:
             gmsh.model.mesh.setPeriodic(dim, list(slave_tags), list(master_tags), list(trans_mat))
+            return
         except Exception as err:
-            if "No corresponding point" not in str(err):
+            msg = str(err)
+            if (
+                "No corresponding point" not in msg
+                and "Could not find counterpart of curve" not in msg
+            ):
                 raise
-            old_geom_tol = gmsh.option.getNumber("Geometry.Tolerance")
+        shift = np.array([trans_mat[3], trans_mat[7], trans_mat[11]], dtype=np.float64)
+        old_geom_tol = gmsh.option.getNumber("Geometry.Tolerance")
+        try:
+            gmsh.option.setNumber("Geometry.Tolerance", max(old_geom_tol, 1e-6))
             try:
-                gmsh.option.setNumber("Geometry.Tolerance", max(old_geom_tol, 1e-6))
                 gmsh.model.mesh.setPeriodic(
                     dim, list(slave_tags), list(master_tags), list(trans_mat)
                 )
-            finally:
-                gmsh.option.setNumber("Geometry.Tolerance", old_geom_tol)
+                return
+            except Exception as err2:
+                if dim != 2 or "Could not find counterpart of curve" not in str(err2):
+                    raise
+            # Per-surface fallback: apply 2D setPeriodic to every surface pair that
+            # succeeds, and for 2-curve sliver/lens surfaces where OCC BSpline
+            # intersection curves share identical endpoints with slight parametric
+            # midpoint drift, explicitly pair their 1D boundary curves by midpoint.
+            for s_tag, m_tag in zip(slave_tags, master_tags):
+                try:
+                    gmsh.model.mesh.setPeriodic(2, [int(s_tag)], [int(m_tag)], list(trans_mat))
+                except Exception as err_pair:
+                    if "Could not find counterpart of curve" not in str(err_pair):
+                        raise
+                    sc = sorted(
+                        {abs(int(t)) for _, t in gmsh.model.getBoundary([(2, int(s_tag))], oriented=False)}
+                    )
+                    mc = sorted(
+                        {abs(int(t)) for _, t in gmsh.model.getBoundary([(2, int(m_tag))], oriented=False)}
+                    )
+                    if len(sc) != len(mc) or not sc:
+                        raise
+
+                    def _curve_mid(c_tag: int) -> np.ndarray:
+                        b0, b1 = gmsh.model.getParametrizationBounds(1, c_tag)
+                        return np.asarray(
+                            gmsh.model.getValue(1, c_tag, [0.5 * (b0[0] + b1[0])]),
+                            dtype=np.float64,
+                        )
+
+                    m_mids = {c: _curve_mid(c) for c in mc}
+                    remaining = set(mc)
+                    for cs in sc:
+                        expected = _curve_mid(cs) - shift
+                        best = min(
+                            remaining,
+                            key=lambda cm: float(np.linalg.norm(expected - m_mids[cm])),
+                        )
+                        remaining.remove(best)
+                        gmsh.model.mesh.setPeriodic(1, [cs], [best], list(trans_mat))
+        finally:
+            gmsh.option.setNumber("Geometry.Tolerance", old_geom_tol)
 
     def _collect_interface_surfaces(
         self,

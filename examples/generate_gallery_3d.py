@@ -1,9 +1,10 @@
 """Generates the 3D microstructure & conforming FE mesh gallery for README.md.
 
-Reproducibly builds all four standalone 3D examples (both Euler-Bernoulli
-deformable cylinder packing and rigid closed irregular NURBS particle packing),
-verifies packing clearances and conforming 3D tetrahedral volume meshes, and
-exports all 7 gallery assets into ``docs/assets/gallery/``.
+Reproducibly builds all standalone 3D examples (Euler-Bernoulli deformable
+cylinder packing, rigid closed irregular NURBS particle packing, and 3D
+closed-NURBS void insertion & subtraction), verifies packing clearances and
+conforming 3D tetrahedral volume meshes, and exports all gallery assets into
+``docs/assets/gallery/``.
 
 Run from the repository root (headless / 0 MiB GPU vRAM):
     LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/generate_gallery_3d.py
@@ -33,11 +34,15 @@ from examples import (
     deformable_cylinders_periodic_3d,
     nurbs_particles_mixed_3d,
     nurbs_particles_periodic_3d,
+    voids_in_cylinders_periodic_3d,
+    voids_in_nurbs_coalesced_3d,
 )
 from fiber_matrix import (
     BoundaryType,
     Mesh3DPlotData,
     Mesh3DQualityReport,
+    VoidPackingRVE3D,
+    VoidShapeDescriptor,
     draw_cylinders_3d,
     draw_mesh_3d,
     draw_nurbs_particles_3d,
@@ -45,6 +50,7 @@ from fiber_matrix import (
     verify_3d_volume_mesh,
     verify_cylinder_packing,
     verify_nurbs_packing_independent,
+    verify_void_configuration,
 )
 
 
@@ -103,6 +109,9 @@ def _render_cylinder_card(
     elev: float,
     azim: float,
     out_path: Path,
+    voids: Any = None,
+    void_color: str = "#e11d48",
+    void_cavity_color: str = "#fda4af",
 ) -> None:
     fig = plt.figure(figsize=(13.8, 6.5), facecolor="#ffffff")
     gs = fig.add_gridspec(
@@ -117,6 +126,7 @@ def _render_cylinder_card(
         if any_wavy
         else f"mean misalignment={result.mean_misalignment_deg:.1f}°"
     )
+    void_note = f", {len(voids)} NURBS voids" if voids else ""
     draw_cylinders_3d(
         rve.cylinders,
         rve.domain,
@@ -132,8 +142,11 @@ def _render_cylinder_card(
         elev=elev,
         azim=azim,
         show_colorbar=True,
+        voids=voids,
+        void_color=void_color,
+        void_alpha=0.45,
         title=(
-            f"3D Microstructure ({len(rve.cylinders)} fibers, solved in {result.iterations} iters)\n"
+            f"3D Microstructure ({len(rve.cylinders)} fibers{void_note}, solved in {result.iterations} iters)\n"
             f"max defl={result.max_deflection:.2f} | {misalign_text}"
         ),
     )
@@ -144,6 +157,11 @@ def _render_cylinder_card(
     _offset_colorbar(fig, ax_geo, dx=0.025)
 
     per_badge = _format_periodic_badge(rve.domain, quality)
+    mesh_vf_str = (
+        f"Fiber VF={quality.mesh_volume_fraction * 100:.1f}%, Void VF={quality.void_volume_fraction * 100:.1f}%"
+        if voids
+        else f"VF={quality.mesh_volume_fraction * 100:.1f}%"
+    )
     draw_mesh_3d(
         mesh_data,
         fig=fig,
@@ -154,12 +172,14 @@ def _render_cylinder_card(
         show_wireframe=True,
         matrix_color="#cbd5e1",
         inclusion_color=inclusion_color,
+        highlight_void_cavities=bool(voids),
+        void_cavity_color=void_cavity_color,
         edge_linewidth=0.22,
         elev=elev,
         azim=azim,
         title=(
             f"Conforming 3D Mesh ({quality.num_nodes:,} nodes, {quality.num_elements:,} tets, "
-            f"VF={quality.mesh_volume_fraction * 100:.1f}%)\n{per_badge}"
+            f"{mesh_vf_str})\n{per_badge}"
         ),
     )
     ax_mesh.title.set_fontsize(9.8)
@@ -172,6 +192,13 @@ def _render_cylinder_card(
         mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
         mpatches.Patch(facecolor=inclusion_color, edgecolor="#0f172a", label="Fiber Tetrahedra"),
     ]
+    if voids:
+        handles.extend(
+            [
+                mpatches.Patch(facecolor=void_color, alpha=0.50, edgecolor="#881337", label="NURBS Void Cavities"),
+                mpatches.Patch(facecolor=void_cavity_color, edgecolor="#9f1239", label="Subtracted Void Walls"),
+            ]
+        )
     fig.legend(
         handles=handles,
         loc="lower center",
@@ -207,6 +234,9 @@ def _render_nurbs_card(
     elev: float,
     azim: float,
     out_path: Path,
+    voids: Any = None,
+    void_color: str = "#e11d48",
+    void_cavity_color: str = "#fda4af",
 ) -> None:
     show_cbar = color_by in ("sphericity", "volume")
     fig = plt.figure(figsize=(13.8, 6.5), facecolor="#ffffff")
@@ -223,6 +253,7 @@ def _render_nurbs_card(
     ax_geo = fig.add_subplot(gs[0, 0], projection="3d")
     ax_mesh = fig.add_subplot(gs[0, 1], projection="3d")
 
+    void_note = f", {len(voids)} coalescing voids" if voids else ""
     draw_nurbs_particles_3d(
         rve.particles,
         rve.domain,
@@ -237,8 +268,11 @@ def _render_nurbs_card(
         elev=elev,
         azim=azim,
         show_colorbar=show_cbar,
+        voids=voids,
+        void_color=void_color,
+        void_alpha=0.45,
         title=(
-            f"3D Microstructure ({len(rve.particles)} NURBS particles, solved in {result.iterations} iters)\n"
+            f"3D Microstructure ({len(rve.particles)} NURBS particles{void_note}, solved in {result.iterations} iters)\n"
             f"SO(3) rotation={result.total_rotation_rad:.2f} rad | rigidity verified"
         ),
     )
@@ -250,6 +284,11 @@ def _render_nurbs_card(
         _offset_colorbar(fig, ax_geo, dx=0.052)
 
     per_badge = _format_periodic_badge(rve.domain, quality)
+    mesh_vf_str = (
+        f"Particle VF={quality.mesh_volume_fraction * 100:.1f}%, Void VF={quality.void_volume_fraction * 100:.1f}%"
+        if voids
+        else f"VF={quality.mesh_volume_fraction * 100:.1f}%"
+    )
     draw_mesh_3d(
         mesh_data,
         fig=fig,
@@ -260,12 +299,14 @@ def _render_nurbs_card(
         show_wireframe=True,
         matrix_color="#cbd5e1",
         inclusion_color=inclusion_color,
+        highlight_void_cavities=bool(voids),
+        void_cavity_color=void_cavity_color,
         edge_linewidth=0.20,
         elev=elev,
         azim=azim,
         title=(
             f"Conforming 3D Mesh ({quality.num_nodes:,} nodes, {quality.num_elements:,} tets, "
-            f"VF={quality.mesh_volume_fraction * 100:.1f}%)\n{per_badge}"
+            f"{mesh_vf_str})\n{per_badge}"
         ),
     )
     ax_mesh.title.set_fontsize(9.8)
@@ -278,6 +319,13 @@ def _render_nurbs_card(
         mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
         mpatches.Patch(facecolor=inclusion_color, edgecolor="#0f172a", label="Particle Tetrahedra"),
     ]
+    if voids:
+        handles.extend(
+            [
+                mpatches.Patch(facecolor=void_color, alpha=0.50, edgecolor="#881337", label="NURBS Void Cavities"),
+                mpatches.Patch(facecolor=void_cavity_color, edgecolor="#9f1239", label="Subtracted Void Walls"),
+            ]
+        )
     fig.legend(
         handles=handles,
         loc="lower center",
@@ -309,26 +357,32 @@ def _render_overview_grid(
     nurbs_res: Any,
     nurbs_mesh: Mesh3DPlotData,
     nurbs_qual: Mesh3DQualityReport,
+    void_rve: Any,
+    void_res: Any,
+    void_mesh: Mesh3DPlotData,
+    void_qual: Mesh3DQualityReport,
     out_path: Path,
 ) -> None:
-    """Render a 2x2 overview showcasing both 3D modes: microstructures + conforming meshes."""
-    fig = plt.figure(figsize=(14.0, 11.6), facecolor="#ffffff")
+    """Render a 3x2 overview showcasing deformable cylinders, NURBS particles, and porous void RVEs."""
+    fig = plt.figure(figsize=(14.0, 16.4), facecolor="#ffffff")
     gs = fig.add_gridspec(
-        2,
+        3,
         2,
         width_ratios=[1.10, 1.0],
         left=0.02,
         right=0.98,
-        top=0.895,
-        bottom=0.06,
-        hspace=0.20,
+        top=0.925,
+        bottom=0.045,
+        hspace=0.22,
         wspace=0.10,
     )
 
     ax_tl = fig.add_subplot(gs[0, 0], projection="3d")
     ax_tr = fig.add_subplot(gs[0, 1], projection="3d")
-    ax_bl = fig.add_subplot(gs[1, 0], projection="3d")
-    ax_br = fig.add_subplot(gs[1, 1], projection="3d")
+    ax_ml = fig.add_subplot(gs[1, 0], projection="3d")
+    ax_mr = fig.add_subplot(gs[1, 1], projection="3d")
+    ax_bl = fig.add_subplot(gs[2, 0], projection="3d")
+    ax_br = fig.add_subplot(gs[2, 1], projection="3d")
 
     draw_cylinders_3d(
         cyl_rve.cylinders,
@@ -376,7 +430,7 @@ def _render_overview_grid(
         nurbs_rve.particles,
         nurbs_rve.domain,
         fig=fig,
-        ax=ax_bl,
+        ax=ax_ml,
         show_periodic_ghosts=True,
         show_domain_box=True,
         color_by="index",
@@ -395,7 +449,7 @@ def _render_overview_grid(
     draw_mesh_3d(
         nurbs_mesh,
         fig=fig,
-        ax=ax_br,
+        ax=ax_mr,
         cutaway="octant",
         cut_fraction=0.52,
         clip_inclusions=False,
@@ -412,12 +466,60 @@ def _render_overview_grid(
         ),
     )
 
-    for ax in (ax_tl, ax_tr, ax_bl, ax_br):
+    draw_cylinders_3d(
+        void_rve.cylinders,
+        void_rve.domain,
+        fig=fig,
+        ax=ax_bl,
+        show_periodic_ghosts=True,
+        show_centerlines=False,
+        show_domain_box=True,
+        color_by="deflection",
+        cmap="viridis",
+        ring_points=18,
+        axial_samples=28,
+        elev=22.0,
+        azim=-52.0,
+        show_colorbar=True,
+        voids=void_rve.voids,
+        void_color="#e11d48",
+        void_alpha=0.45,
+        title=(
+            f"Continuous Fibers + Overlapping Closed-NURBS Voids\n"
+            f"{len(void_rve.cylinders)} fibers, {len(void_rve.voids)} voids | "
+            f"void VF={void_res.estimated_void_vf * 100:.1f}% | 3-Axis Periodic"
+        ),
+    )
+
+    draw_mesh_3d(
+        void_mesh,
+        fig=fig,
+        ax=ax_br,
+        cutaway="octant",
+        cut_fraction=0.52,
+        clip_inclusions=False,
+        show_wireframe=True,
+        matrix_color="#cbd5e1",
+        inclusion_color="#0284c7",
+        highlight_void_cavities=True,
+        void_cavity_color="#fda4af",
+        edge_linewidth=0.20,
+        elev=22.0,
+        azim=-52.0,
+        title=(
+            f"Conforming Porous 3D Volume Mesh (Voids Subtracted)\n"
+            f"{void_qual.num_elements:,} tets | Fiber VF={void_qual.mesh_volume_fraction * 100:.1f}%, "
+            f"Void VF={void_qual.void_volume_fraction * 100:.1f}% | X/Y/Z Periodic Verified"
+        ),
+    )
+
+    for ax in (ax_tl, ax_tr, ax_ml, ax_mr, ax_bl, ax_br):
         ax.title.set_fontsize(10.0)
         ax.title.set_fontweight("bold")
         ax.title.set_color("#1e293b")
         ax.tick_params(labelsize=8)
     _offset_colorbar(fig, ax_tl, dx=0.024)
+    _offset_colorbar(fig, ax_bl, dx=0.024)
 
     handles = [
         Line2D([0], [0], color="#16a34a", lw=2.0, ls="--", label="Periodic Boundary"),
@@ -425,23 +527,25 @@ def _render_overview_grid(
         mpatches.Patch(facecolor="#cbd5e1", edgecolor="#334155", label="Matrix Tetrahedra"),
         mpatches.Patch(facecolor="#2563eb", edgecolor="#0f172a", label="Fiber Tetrahedra"),
         mpatches.Patch(facecolor="#ea580c", edgecolor="#0f172a", label="NURBS Particle Tetrahedra"),
+        mpatches.Patch(facecolor="#e11d48", alpha=0.50, edgecolor="#881337", label="NURBS Void Cavities"),
+        mpatches.Patch(facecolor="#fda4af", edgecolor="#9f1239", label="Subtracted Void Walls"),
     ]
     fig.legend(
         handles=handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, 0.012),
-        ncol=len(handles),
-        fontsize=9.0,
+        bbox_to_anchor=(0.5, 0.008),
+        ncol=4,
+        fontsize=8.8,
         framealpha=0.96,
         edgecolor="#cbd5e1",
     )
 
     fig.suptitle(
-        "Fiber-Matrix SVE Generator — 3D Microstructure & Conforming Volume Mesh Gallery",
+        "Fiber-Matrix SVE Generator — 3D Microstructure, Porosity & Conforming Mesh Gallery",
         fontsize=15.0,
         fontweight="bold",
         color="#0f172a",
-        y=0.972,
+        y=0.98,
     )
     fig.savefig(str(out_path), dpi=180, bbox_inches="tight", facecolor="#ffffff")
     plt.close(fig)
@@ -676,7 +780,170 @@ def main() -> None:
         )
         print(f"  Saved {n2_png.relative_to(REPO_ROOT)}")
 
-        # 5. 2x2 Gallery Overview Grid (both 3D modes: microstructures + conforming meshes)
+        # 6. 3D Periodic Continuous Cylinders + Overlapping Closed-NURBS Voids
+        print("[6/8] Building 3D periodic continuous cylinders with overlapping tubular NURBS voids...")
+        rve_v1 = voids_in_cylinders_periodic_3d.build_rve()
+        res_v1_cyl = rve_v1.solve(min_spacing_ratio=0.06, rigid_mobility=0.25)
+        vrep_v1_cyl = verify_cylinder_packing(
+            rve_v1.cylinders, rve_v1.domain, min_gap=0.06 * 2.0
+        )
+        assert res_v1_cyl.converged and vrep_v1_cyl.passed, f"Void-cylinders case failed: {res_v1_cyl}, {vrep_v1_cyl}"
+
+        void_descs_v1 = [
+            VoidShapeDescriptor.inter_fiber_tubular(
+                equivalent_radius=1.0, elongation=2.2, seed=200 + i
+            )
+            for i in range(4)
+        ]
+        res_v1_void = rve_v1.insert_voids(
+            num_voids=len(void_descs_v1),
+            void_vf=0.08,
+            shape_descriptors=void_descs_v1,
+            allow_void_overlap=False,
+            min_spacing_ratio=0.05,
+            seed=voids_in_cylinders_periodic_3d.DEFAULT_SEED + 100,
+        )
+        avg_vr_v1 = sum(
+            v.shape.compute_shape_metrics().equivalent_radius for v in rve_v1.voids
+        ) / len(rve_v1.voids)
+        vrep_v1_void = verify_void_configuration(
+            rve_v1.voids,
+            rve_v1.domain,
+            allow_void_overlap=False,
+            min_gap=0.05 * 2.0 * avg_vr_v1,
+            target_void_vf=0.08,
+        )
+        assert res_v1_void.converged and vrep_v1_void.passed, f"Void-cylinders voids failed: {res_v1_void}, {vrep_v1_void}"
+
+        mres_v1 = rve_v1.create_mesh(
+            mesh_name=os.path.join(tmpdir, "voids_in_cylinders_periodic"),
+            mesh_size_factor=0.85,
+            check_periodicity=True,
+            surface_groups=True,
+            anchor_node_groups=True,
+            void_surface_group=True,
+        )
+        qual_v1 = verify_3d_volume_mesh(mres_v1.msh_path, rve_v1.domain, check_periodicity=True)
+        assert qual_v1.passed and qual_v1.periodicity_passed, f"Void-cylinders mesh failed: {qual_v1}"
+        mdata_v1 = load_3d_mesh_for_plotting(mres_v1.msh_path)
+
+        v1_png = gallery_dir / "voids_3d_cylinders_periodic.png"
+        _render_cylinder_card(
+            rve=rve_v1,
+            result=res_v1_cyl,
+            mesh_data=mdata_v1,
+            quality=qual_v1,
+            title="3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids",
+            subtitle="3-axis periodic wavy fibers notched/pierced by tubular inter-fiber voids (Void VF = 8%, 4 voids)",
+            color_by="deflection",
+            cmap="viridis",
+            show_centerlines=False,
+            inclusion_color="#0284c7",
+            elev=22.0,
+            azim=-52.0,
+            out_path=v1_png,
+            voids=rve_v1.voids,
+        )
+        print(f"  Saved {v1_png.relative_to(REPO_ROOT)}")
+
+        # 7. 3D Mixed-Boundary NURBS Particles + Coalescing Closed-NURBS Voids
+        print("[7/8] Building 3D mixed-boundary NURBS particles with coalescing QMC-calibrated voids...")
+        rve_v2 = voids_in_nurbs_coalesced_3d.build_rve()
+        sigs_v2 = [p.shape.rigidity_signature() for p in rve_v2.particles]
+        res_v2_p = rve_v2.solve(min_spacing_ratio=0.06, iterations_max=400)
+        vrep_v2_p = verify_nurbs_packing_independent(
+            rve_v2.particles,
+            rve_v2.domain,
+            min_gap=0.06 * 2.0,
+            initial_signatures=sigs_v2,
+        )
+        assert res_v2_p.converged and vrep_v2_p.passed, f"Void-NURBS particles failed: {res_v2_p}, {vrep_v2_p}"
+
+        res_v2_void = rve_v2.insert_voids(
+            num_voids=6,
+            void_vf=0.10,
+            allow_void_overlap=True,
+            wall_clearance=None,
+            seed=voids_in_nurbs_coalesced_3d.DEFAULT_SEED + 50,
+        )
+        vrep_v2_void = verify_void_configuration(
+            rve_v2.voids,
+            rve_v2.domain,
+            allow_void_overlap=True,
+            wall_clearance=None,
+            target_void_vf=0.10,
+            vf_tol=0.02,
+        )
+        assert res_v2_void.converged and vrep_v2_void.passed, f"Void-NURBS voids failed: {res_v2_void}, {vrep_v2_void}"
+
+        mres_v2 = rve_v2.create_mesh(
+            mesh_name=os.path.join(tmpdir, "voids_in_nurbs_coalesced"),
+            mesh_size_factor=0.78,
+            check_periodicity=True,
+            surface_groups=True,
+            anchor_node_groups=True,
+            void_surface_group=True,
+        )
+        qual_v2 = verify_3d_volume_mesh(mres_v2.msh_path, rve_v2.domain, check_periodicity=True)
+        assert qual_v2.passed and qual_v2.periodicity_passed, f"Void-NURBS mesh failed: {qual_v2}"
+        mdata_v2 = load_3d_mesh_for_plotting(mres_v2.msh_path)
+
+        v2_png = gallery_dir / "voids_3d_nurbs_coalesced.png"
+        _render_nurbs_card(
+            rve=rve_v2,
+            result=res_v2_p,
+            mesh_data=mdata_v2,
+            quality=qual_v2,
+            title="3D Mixed-Boundary NURBS Particles with Coalescing Voids",
+            subtitle="X/Y periodic + finite Z walls with overlapping voids calibrated via Halton QMC (Void VF = 10%, 6 voids)",
+            color_by="sphericity",
+            cmap="turbo",
+            inclusion_color="#ea580c",
+            elev=22.0,
+            azim=-50.0,
+            out_path=v2_png,
+            voids=rve_v2.voids,
+        )
+        print(f"  Saved {v2_png.relative_to(REPO_ROOT)}")
+
+        # 8. Standalone 3D Void SO(3) Packing Relaxation GIF
+        print("[8/8] Building 3D closed-NURBS void packing relaxation GIF...")
+        void_anim_descs = [
+            VoidShapeDescriptor.inter_fiber_tubular(
+                equivalent_radius=1.0, elongation=2.0, seed=50 + i
+            )
+            for i in range(6)
+        ]
+        rve_v_anim = VoidPackingRVE3D()
+        rve_v_anim.initialize_box_rve(
+            num_voids=len(void_anim_descs),
+            void_vf=0.14,
+            boundary_type=BoundaryType.PERIODIC,
+            shape_descriptors=void_anim_descs,
+            allow_void_overlap=False,
+            seed=17,
+        )
+        void_gif = gallery_dir / "voids_3d_relaxation.gif"
+        res_v_anim, _ = rve_v_anim.animate(
+            void_gif,
+            solve_kwargs={"min_spacing_ratio": 0.05, "iterations_max": 300},
+            sample_every=1,
+            max_frames=24,
+            duration_ms=165,
+            hold_final_frames=6,
+            figsize=(6.8, 5.6),
+            dpi=120,
+            orbit_deg=24.0,
+            elev=24.0,
+            azim=-52.0,
+            show_periodic_ghosts=True,
+            num_u=14,
+            num_v=22,
+        )
+        assert res_v_anim.converged, f"Void animation failed: {res_v_anim}"
+        print(f"  Saved {void_gif.relative_to(REPO_ROOT)}")
+
+        # 9. 3x2 Gallery Overview Grid (cylinders, NURBS particles, and porous void RVEs)
         overview_png = gallery_dir / "gallery_3d_overview.png"
         _render_overview_grid(
             cyl_rve=rve_c2,
@@ -687,6 +954,10 @@ def main() -> None:
             nurbs_res=res_n1,
             nurbs_mesh=mdata_n1,
             nurbs_qual=qual_n1,
+            void_rve=rve_v1,
+            void_res=res_v1_void,
+            void_mesh=mdata_v1,
+            void_qual=qual_v1,
             out_path=overview_png,
         )
         print(f"Saved 3D gallery overview: {overview_png.relative_to(REPO_ROOT)}")

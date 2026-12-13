@@ -43,6 +43,9 @@ EXPECTED_3D_GALLERY_ASSETS = [
     "docs/assets/gallery/nurbs_3d_periodic_particles.png",
     "docs/assets/gallery/nurbs_3d_mixed_boundary.png",
     "docs/assets/gallery/nurbs_3d_relaxation.gif",
+    "docs/assets/gallery/voids_3d_cylinders_periodic.png",
+    "docs/assets/gallery/voids_3d_nurbs_coalesced.png",
+    "docs/assets/gallery/voids_3d_relaxation.gif",
 ]
 
 STANDALONE_3D_BUILDERS = [
@@ -173,7 +176,8 @@ class TestReadme3DQuickStartSnippets:
         for idx, block in enumerate(py_blocks):
             ast.parse(block, filename=f"README.md#python-block-{idx}")
 
-        # Identify the 3D Quick Start blocks (deformable cylinders, rigid NURBS, & voids)
+        # Identify the 3D Quick Start blocks (deformable cylinders, rigid NURBS,
+        # voids in cylinders, & standalone porous voids)
         blocks_3d = [
             block
             for block in py_blocks
@@ -181,8 +185,8 @@ class TestReadme3DQuickStartSnippets:
             or ("RigidNURBSPackingRVE3D" in block)
             or ("VoidPackingRVE3D" in block)
         ]
-        assert len(blocks_3d) == 3, (
-            f"Expected 3 3D Quick Start Python blocks in README.md, found {len(blocks_3d)}"
+        assert len(blocks_3d) == 4, (
+            f"Expected 4 3D Quick Start Python blocks in README.md, found {len(blocks_3d)}"
         )
 
         try:
@@ -199,7 +203,8 @@ class TestReadme3DQuickStartSnippets:
                 suffixes = {p.suffix.lower() for p in produced if p.is_file() and p.stat().st_size > 0}
                 assert ".msh" in suffixes, f"3D snippet {idx} did not produce .msh output"
                 assert ".png" in suffixes, f"3D snippet {idx} did not produce .png output"
-                assert ".gif" in suffixes, f"3D snippet {idx} did not produce .gif output"
+                if ".animate(" in code:
+                    assert ".gif" in suffixes, f"3D snippet {idx} did not produce .gif output"
         finally:
             plt.close("all")
 

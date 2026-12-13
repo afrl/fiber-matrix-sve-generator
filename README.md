@@ -108,18 +108,34 @@ Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) of cus
 
 ![3D Mixed-Boundary Triaxial NURBS Particles](docs/assets/gallery/nurbs_3d_mixed_boundary.png)
 
+### 6. 3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids (`Void VF = 8%`, 4 voids)
+3-axis `PERIODIC` continuous wavy fiber composite RVE (`DeformableCylinderRVE3D.insert_voids`) with prolate inter-fiber tubular closed-NURBS voids (`VoidShapeDescriptor.inter_fiber_tubular`) that freely overlap and notch/pierce both fibers and matrix. Single-pass OpenCASCADE General Fuse boolean subtraction removes void cavities from all solid phases while preserving perforated `X/Y/Z` periodic boundary nodes and tagging internal cavity walls as `"VoidSurface"`.
+- **Example script:** [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py)
+
+![3D Periodic Continuous Fibers with Overlapping Closed-NURBS Voids](docs/assets/gallery/voids_3d_cylinders_periodic.png)
+
+### 7. 3D Mixed-Boundary NURBS Particles with Coalescing Voids (`Void VF = 10%`, 6 voids)
+Mixed-boundary 3D RVE (`PERIODIC` in x/y, `FINITE` top/bottom walls in z) populated with irregular NURBS particles and overlapping closed-NURBS voids (`allow_void_overlap=True`, `wall_clearance=None`). Overlapping voids boolean-coalesce into connected multi-lobe pores and open cleanly onto `FINITE` faces, automatically scaled via Halton QMC winding-number secant calibration to hit the target domain porosity (`X/Y` periodic nodes verified).
+- **Example script:** [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py)
+
+![3D Mixed-Boundary NURBS Particles with Coalescing Voids](docs/assets/gallery/voids_3d_nurbs_coalesced.png)
+
 ### 3D Packing-Relaxation Animations
-Both 3D packing modes support multi-frame relaxation GIF export via `rve.animate(...)` (or `CylinderPackingRecorder3D` / `NURBSPackingRecorder3D`), capturing progression from initial overlapping placement to converged equilibrium:
+All 3D packing modes support multi-frame relaxation GIF export via `rve.animate(...)` (or `CylinderPackingRecorder3D`, `NURBSPackingRecorder3D`, `VoidPackingRecorder3D`), capturing progression from initial overlapping placement to converged equilibrium:
 
 <table>
   <tr>
     <td align="center">
-      <img src="docs/assets/gallery/cylinders_3d_relaxation.gif" alt="3D Deformable Cylinder Bending Relaxation" width="420" /><br />
+      <img src="docs/assets/gallery/cylinders_3d_relaxation.gif" alt="3D Deformable Cylinder Bending Relaxation" width="320" /><br />
       <em>3D Deformable Cylinder Euler-Bernoulli Bending Relaxation</em>
     </td>
     <td align="center">
-      <img src="docs/assets/gallery/nurbs_3d_relaxation.gif" alt="3D Rigid NURBS Particle SO(3) Relaxation" width="420" /><br />
+      <img src="docs/assets/gallery/nurbs_3d_relaxation.gif" alt="3D Rigid NURBS Particle SO(3) Relaxation" width="320" /><br />
       <em>3D Rigid Closed NURBS Particle Translation + SO(3) Relaxation</em>
+    </td>
+    <td align="center">
+      <img src="docs/assets/gallery/voids_3d_relaxation.gif" alt="3D Closed-NURBS Void Packing SO(3) Relaxation" width="320" /><br />
+      <em>3D Closed-NURBS Void Packing Translation + SO(3) Relaxation</em>
     </td>
   </tr>
 </table>
@@ -453,7 +469,79 @@ Native 3D conforming meshes (`DeformableCylinderMesher3D` and `RigidNURBSMesher3
 
 ### 6. 3D Closed-NURBS Voids & Porosity Subtraction
 
-Insert irregular closed-NURBS void cavities into any 3D RVE (`DeformableCylinderRVE3D.insert_voids`, `RigidNURBSPackingRVE3D.insert_voids`, `FiberRVE.insert_voids_3d`, or standalone `VoidPackingRVE3D`). Voids freely overlap fibers and inclusions, optionally coalesce (`allow_void_overlap=True`), subtract from solid volumes during meshing, and preserve perforated 3D periodicity (see [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py) and [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py)):
+Insert irregular closed-NURBS void cavities into any 3D RVE (`DeformableCylinderRVE3D.insert_voids`, `RigidNURBSPackingRVE3D.insert_voids`, extruded `FiberRVE.insert_voids_3d`, or standalone `VoidPackingRVE3D`), as well as 2D irregular pores (`FiberRVE` + `insert_voids_2d`) and zero- or finite-thickness interlaminar voids in periodic laminates (`LaminateRVE3D`).
+
+Key void capabilities:
+- **Morphology Presets**: `VoidShapeDescriptor.spherical_pore(...)`, `VoidShapeDescriptor.inter_fiber_tubular(...)`, `VoidShapeDescriptor.inter_ply_pancake(...)`, or custom irregular NURBS parameters.
+- **Overlap & Volume Subtraction**: Voids freely overlap, notch, or pierce fibers and particle inclusions without repulsion, subtracting cleanly from `Matrix` and `Fibers`/`Particles` in a single OpenCASCADE General Fuse pass while keeping nominal pre-void inclusion `vf` intact and reporting effective post-cut fractions (`mesh_result.void_volume_fraction`, `mesh_result.effective_inclusion_vf`, `mesh_result.effective_matrix_vf`).
+- **Non-Overlapping vs. Coalescing Pores**: Set `allow_void_overlap=False` (default) for SO(3) + translation void-void relaxation, or `allow_void_overlap=True` for overlapping voids that boolean-coalesce into connected cavities with automatic Halton QMC winding-number calibration to match target `void_vf`.
+- **Boundary Semantics & Cavity Tagging**: Preserves perforated `PERIODIC` faces (including 3-axis periodic hexagons), opens onto `FINITE` faces by default (`wall_clearance=None`) or stays interior (`wall_clearance >= 0.0`), supports symmetry-plane mirroring (`mirror_across_symmetric=True`), and optionally exports internal cavity walls as a `"VoidSurface"` physical group (`void_surface_group=True`) with local cavity refinement (`void_mesh_size`).
+
+#### 6a. Overlapping Voids in a Periodic 3D Fiber Composite RVE
+
+See [`examples/voids_in_cylinders_periodic_3d.py`](examples/voids_in_cylinders_periodic_3d.py) and [`examples/voids_in_nurbs_coalesced_3d.py`](examples/voids_in_nurbs_coalesced_3d.py) for complete scripts:
+
+```python
+from fiber_matrix import (
+    BoundaryType,
+    DeformableCylinderRVE3D,
+    VoidShapeDescriptor,
+    save_cylinders_figure_3d,
+    save_mesh_figure_3d,
+    verify_3d_volume_mesh,
+)
+
+# 1. Pack a 3-axis periodic continuous fiber composite RVE
+rve = DeformableCylinderRVE3D()
+rve.initialize_box_rve(
+    num_fibers=6,
+    vf=0.22,
+    avg_diam=2.0,
+    aspect_ratios=(1.0, 1.0, 1.35),
+    continuous=True,
+    boundary_type=BoundaryType.PERIODIC,
+    misalignment_std_deg=6.5,
+    seed=23,
+)
+rve.solve(min_spacing_ratio=0.06, rigid_mobility=0.25)
+
+# 2. Insert prolate inter-fiber NURBS voids that may overlap fibers & matrix
+void_descs = [
+    VoidShapeDescriptor.inter_fiber_tubular(equivalent_radius=1.0, elongation=2.2, seed=200 + i)
+    for i in range(4)
+]
+void_res = rve.insert_voids(
+    num_voids=len(void_descs),
+    void_vf=0.08,
+    shape_descriptors=void_descs,
+    allow_void_overlap=False,  # Set True to allow void-void coalescence
+    min_spacing_ratio=0.05,
+    seed=123,
+)
+assert void_res.converged
+
+# 3. Mesh with conforming void subtraction and verify perforated X/Y/Z periodicity
+mesh_result = rve.create_mesh(
+    mesh_name="porous_cylinders_3d",
+    mesh_size_factor=0.85,
+    check_periodicity=True,
+    surface_groups=True,
+    anchor_node_groups=True,
+    void_surface_group=True,
+)
+quality = verify_3d_volume_mesh(mesh_result.msh_path, rve.domain, check_periodicity=True)
+assert quality.passed and quality.periodicity_passed and quality.void_surface_face_count > 0
+print(
+    f"Void VF={mesh_result.void_volume_fraction:.3f}, "
+    f"Effective Fiber VF={mesh_result.effective_inclusion_vf:.3f}"
+)
+
+# 4. Visualize microstructure with translucent void overlay & cutaway porous mesh
+save_cylinders_figure_3d(rve.cylinders, rve.domain, "porous_cylinders_3d.png", voids=rve.voids)
+save_mesh_figure_3d(mesh_result.msh_path, "porous_cylinders_mesh_3d.png", cutaway="octant")
+```
+
+#### 6b. Standalone Porous Matrix RVE (`VoidPackingRVE3D`)
 
 ```python
 from fiber_matrix import (
@@ -538,10 +626,12 @@ GitHub Pages.
 ## Project Structure
 
 - `fiber_matrix/`: Main package source.
-  - `models/`: 2D and 3D geometric entities (`fiber.py`, `boundary.py`, `boundary_3d.py`, `beam.py`, `cylinder_3d.py`, `nurbs.py`, `nurbs_generator.py`, `rigid_particle_3d.py`).
-  - `generation/`: 2D fiber placement (`placement.py`), 3D deformable cylinder packing (`cylinder_packing_3d.py`), and 3D rigid NURBS collision & packing (`nurbs_collision.py`, `nurbs_packing_3d.py`).
-  - `meshing/`: GMSH OpenCASCADE meshers for 2D (`gmsh_mesher.py`), extruded 3D (`gmsh_mesher_3d.py`), and native 3D conforming cylinders & NURBS particles (`gmsh_mesher_3d_packing.py`).
-  - `visualization/`: 2D plotting (`plotting.py`), 3D static microstructure & cutaway mesh plotting (`plotting_3d.py`), 3D packing-relaxation GIF exporters (`animation_3d.py`), and interactive 3D Matplotlib viewer (`viewer_3d.py`).
+  - `models/`: 2D and 3D geometric entities (`fiber.py`, `boundary.py`, `boundary_3d.py`, `beam.py`, `cylinder_3d.py`, `nurbs.py`, `nurbs_generator.py`, `rigid_particle_3d.py`, `void_3d.py`, `coating.py`, `cross_section.py`, `shaped_fiber_3d.py`, `defects_2d.py`, `laminate.py`).
+  - `generation/`: 2D fiber/shaped placement (`placement.py`, `shaped_packing_2d.py`, `defects_2d.py`), 3D deformable cylinder & orientation-tensor packing (`cylinder_packing_3d.py`, `orientation_sampling.py`), 3D rigid NURBS & void insertion (`nurbs_collision.py`, `nurbs_packing_3d.py`, `void_insertion_3d.py`), and 3D hybrid/laminate RVEs (`hybrid_rve_3d.py`, `laminate_3d.py`).
+  - `meshing/`: GMSH OpenCASCADE meshers for 2D (`gmsh_mesher.py`, `shaped_mesher_2d.py`, `defects_mesher_2d.py`), extruded 3D (`gmsh_mesher_3d.py`), native 3D conforming cylinders, NURBS particles, voids, hybrid & laminate RVEs (`gmsh_mesher_3d_packing.py`, `shaped_mesher_3d.py`, `hybrid_mesher_3d.py`, `laminate_mesher_3d.py`), and zero-thickness cohesive zone element splitting (`cohesive.py`).
+  - `export/`: Per-element local material orientation field export (`orientation.py`) and periodic voxel/FFT rasterization to `.vti`, `.npy`, and HDF5 (`voxel.py`).
+  - `analysis/`: Quantitative microstructure characterization (`spatial.py`, `voronoi.py`, `pores.py`, `orientation.py`).
+  - `visualization/`: 2D plotting (`plotting.py`), 3D static microstructure, void & cutaway mesh plotting (`plotting_3d.py`), 3D packing-relaxation GIF exporters (`animation_3d.py`), and interactive 3D Matplotlib viewer (`viewer_3d.py`).
 - `docs/`: Documentation source files and 2D/3D gallery assets (`docs/assets/gallery/`).
 - `examples/`: Runnable 2D, extruded 3D, and native 3D example scripts plus gallery generators (`generate_gallery.py`, `generate_gallery_3d.py`).
 - `tests/`: Automated test suite covering 2D/3D packing, conforming meshing, visualization, and documentation integrity.
