@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -10,6 +11,12 @@ except (ImportError, OSError) as exc:
     gmsh = None
     _gmsh_import_error = exc
 
+from fiber_matrix.meshing.mesh_controls import (
+    MeshControls,
+    apply_high_order_and_periodic_sync_3d,
+    configure_gmsh_sizing_3d,
+    untangle_3d_subdivided_hex_mesh,
+)
 from fiber_matrix.models.boundary import BoundaryType, LinearBoundary
 from fiber_matrix.models.coating import CoatingSpec
 from fiber_matrix.models.fiber import Fiber, PeriodicPrimaryFiber
@@ -64,6 +71,7 @@ class GmshMesher3D:
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ):
         """Creates a 3D fiber/matrix volume mesh using GMSH.
 
@@ -135,12 +143,26 @@ class GmshMesher3D:
             raise ValueError(
                 f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
             )
+        if mesh_controls is not None and not isinstance(mesh_controls, MeshControls):
+            raise ValueError(
+                f"mesh_controls must be a MeshControls instance or None, got {type(mesh_controls).__name__}."
+            )
 
         void_list = list(voids) if voids is not None else []
         if void_list and recombine_prisms:
             raise ValueError(
                 "recombine_prisms=True cannot be combined with 3D NURBS voids; "
                 "set recombine_prisms=False for unstructured 3D tetrahedral meshing."
+            )
+        if mesh_controls is not None:
+            mesh_controls.resolved_element_type_3d(
+                extruded=True, has_3d_voids=bool(void_list)
+            )
+            mesh_controls.validate_cohesive_compatibility(
+                has_cohesive_or_cracks=bool(cohesive_interfaces),
+                dim=3,
+                extruded_3d=True,
+                has_3d_voids=bool(void_list),
             )
 
         result = None
@@ -169,9 +191,10 @@ class GmshMesher3D:
                     void_mesh_size=void_mesh_size,
                     mirror_across_symmetric=mirror_across_symmetric,
                     coating=coating,
+                    mesh_controls=mesh_controls,
                 )
             else:
-                self._build_and_write_mesh(
+                result = self._build_and_write_mesh(
                     fibers=fibers,
                     boundaries=boundaries,
                     thickness=thickness,
@@ -191,6 +214,7 @@ class GmshMesher3D:
                     boundary_refinement_distance=boundary_refinement_distance,
                     recombine_prisms=recombine_prisms,
                     coating=coating,
+                    mesh_controls=mesh_controls,
                 )
         finally:
             if gmsh.isInitialized():
@@ -246,7 +270,16 @@ class GmshMesher3D:
         boundary_refinement_distance: float,
         recombine_prisms: bool,
         coating: Optional[CoatingSpec] = None,
+        mesh_controls: Optional[MeshControls] = None,
+        _force_hex_subdivide: bool = False,
     ):
+        from fiber_matrix.meshing.gmsh_mesher_3d_packing import (
+            Mesh3DResult,
+            _BasePackingMesher3D,
+        )
+        from fiber_matrix.models.void_3d import PrismDomain3D
+
+        gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add(self.mesh_name)
 
         all_b_points = []
@@ -363,7 +396,7 @@ class GmshMesher3D:
                 clipped_layers_dimtags.append([])
 
         refinement_dimtags = []
-        if not uniform_mesh and coating is None:
+        if not uniform_mesh and coating is None and mesh_controls is None:
             refinement_distance = self._default_refinement_distance(
                 mesh_size_factor,
                 fiber_mesh_size,
@@ -446,13 +479,37 @@ class GmshMesher3D:
             for tag in final_matrix_tags + final_fiber_tags + all_interphase_2d_tags
         ]
 
+        resolved_et3 = "prism" if recombine_prisms else "tet"
+        use_hex_subdivide = False
+        eff_recombine_extrude = bool(recombine_prisms)
+        eff_z_layers = int(z_layers)
+        if mesh_controls is not None:
+            resolved_et3 = mesh_controls.resolved_element_type_3d(
+                extruded=True, has_3d_voids=False
+            )
+            if resolved_et3 == "prism":
+                eff_recombine_extrude = True
+            elif resolved_et3 == "tet":
+                eff_recombine_extrude = False
+            elif resolved_et3 == "hex":
+                if (
+                    _force_hex_subdivide
+                    or mesh_controls.recombination_algorithm == "subdivide"
+                ):
+                    use_hex_subdivide = True
+                    eff_recombine_extrude = False
+                    if mesh_controls.compensate_subdivision_size:
+                        eff_z_layers = max(1, int(round(z_layers / 2.0)))
+                else:
+                    eff_recombine_extrude = True
+
         gmsh.model.occ.extrude(
             all_base_surfaces,
             0,
             0,
             thickness,
-            numElements=[z_layers],
-            recombine=recombine_prisms,
+            numElements=[eff_z_layers],
+            recombine=eff_recombine_extrude,
         )
         gmsh.model.occ.synchronize()
 
@@ -533,56 +590,299 @@ class GmshMesher3D:
         if anchor_node_groups:
             self._add_anchor_node_physical_groups(all_b_points, thickness, rve_extent)
 
-        if coating is not None and all_interphase_vol_tags:
-            self._apply_coating_radial_mesh_field(
-                coating=coating,
-                fibers=fibers,
-                interphase_volume_tags=all_interphase_vol_tags,
-                rve_extent=rve_extent,
-                mesh_size_factor=mesh_size_factor,
-                matrix_mesh_size=matrix_mesh_size if not uniform_mesh else None,
-                uniform_mesh=uniform_mesh,
-                fiber_mesh_size=fiber_mesh_size,
-                boundary_mesh_size=boundary_mesh_size,
-                interface_refinement_distance=interface_refinement_distance,
-                boundary_refinement_distance=boundary_refinement_distance,
-                boundaries=boundaries,
-                thickness=thickness,
-                fiber_volume_tags=fiber_volume_tags,
+        if mesh_controls is not None:
+            prism_dom = PrismDomain3D(boundaries, thickness, periodic_z=bool(periodic_z))
+            mat_set_e = set(matrix_volume_tags)
+            fib_set_e = set(fiber_volume_tags)
+            inter_sets_e = {
+                gn: set(vt) for gn, vt in interphase_volume_groups.items() if vt
+            }
+            helper_e = _BasePackingMesher3D(self.mesh_name)
+            iface_surfs_e = helper_e._collect_interface_surfaces(
+                mat_set_e,
+                fib_set_e,
+                extra_vol_sets=inter_sets_e if inter_sets_e else None,
             )
-            # Enforce periodic 1D correspondence on z=0 base curves before structured extrusion
-            self._set_periodic_base_curve_constraints(boundaries, rve_extent, thickness)
-        elif uniform_mesh and mesh_size_factor:
-            gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
-        elif not uniform_mesh:
-            self._apply_material_mesh_sizes(
-                boundaries,
-                all_b_points,
-                thickness,
-                matrix_volume_tags,
-                fiber_volume_tags,
-                rve_extent,
-                mesh_size_factor,
-                fiber_mesh_size,
-                matrix_mesh_size,
-                boundary_mesh_size,
-                interface_refinement_distance,
-                boundary_refinement_distance,
-                periodic_surface_pairs,
+            ext_surfs_e = sorted(
+                set(bottom_surface_tags)
+                | set(top_surface_tags)
+                | {t for tlist in side_surface_map.values() for t in tlist}
             )
+            coat_surfs_e: Optional[List[int]] = None
+            coat_h_e: Optional[float] = None
+            coat_dmin_e = 0.0
+            coat_dmax_e: Optional[float] = None
+            if coating is not None and all_interphase_vol_tags:
+                coat_surfs_e = sorted(
+                    {
+                        abs(int(t))
+                        for d, t in gmsh.model.getBoundary(
+                            [(3, int(v)) for v in all_interphase_vol_tags],
+                            combined=False,
+                            oriented=False,
+                            recursive=False,
+                        )
+                        if d == 2
+                    }
+                )
+                min_t = coating.min_layer_thickness
+                total_t = coating.total_thickness
+                avg_r = float(np.mean([f.radius for f in fibers])) if fibers else min_t
+                coat_h_e = min_t / float(max(coating.radial_elements, 1))
+                coat_dmin_e = 0.5 * min_t
+                coat_dmax_e = max(4.0 * total_t, 0.5 * avg_r)
 
-        gmsh.model.mesh.generate(3)
+            base_h_e = (
+                float(mesh_size_factor)
+                if mesh_size_factor
+                else max(rve_extent / 12.0, 1e-12)
+            )
+            configure_gmsh_sizing_3d(
+                mesh_controls,
+                base_size=base_h_e,
+                extent=float(np.linalg.norm(prism_dom.dims)),
+                domain=prism_dom,
+                interface_surfaces=iface_surfs_e,
+                void_surfaces=[],
+                exterior_surfaces=ext_surfs_e,
+                coating_surfaces=coat_surfs_e,
+                coating_size=coat_h_e,
+                coating_dist_min=coat_dmin_e,
+                coating_dist_max=coat_dmax_e,
+                will_subdivide=use_hex_subdivide,
+            )
+            # Register 1D z=0 base curve periodic constraints BEFORE structured extrusion meshing;
+            # 2D lateral extruded surfaces already carry Extrude constraints and get setPeriodic AFTER meshing.
+            self._set_periodic_base_curve_constraints(boundaries, rve_extent, thickness)
+
+            gmsh.option.setNumber("Mesh.ElementOrder", 1)
+            gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
+            if resolved_et3 == "hex" and not use_hex_subdivide:
+                rec_alg = (
+                    2
+                    if mesh_controls.recombination_algorithm == "blossom_full_quad"
+                    else 1
+                )
+                gmsh.option.setNumber("Mesh.RecombineAll", 1)
+                gmsh.option.setNumber("Mesh.RecombinationAlgorithm", rec_alg)
+            else:
+                gmsh.option.setNumber("Mesh.RecombineAll", 0)
+
+            need_hex_fallback = False
+            try:
+                gmsh.model.mesh.generate(3)
+                if resolved_et3 == "hex" and not use_hex_subdivide:
+                    etypes_now = {int(t) for t in gmsh.model.mesh.getElementTypes(3)}
+                    if etypes_now != {5}:
+                        need_hex_fallback = True
+            except Exception:
+                if resolved_et3 == "hex" and not use_hex_subdivide:
+                    need_hex_fallback = True
+                else:
+                    raise
+
+            if need_hex_fallback:
+                gmsh.option.setNumber("Mesh.RecombineAll", 0)
+                gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
+                gmsh.model.remove()
+                return self._build_and_write_mesh(
+                    fibers=fibers,
+                    boundaries=boundaries,
+                    thickness=thickness,
+                    mesh_size_factor=mesh_size_factor,
+                    z_layers=z_layers,
+                    visualize_gui=visualize_gui,
+                    check_periodicity=check_periodicity,
+                    periodic_z=periodic_z,
+                    surface_groups=surface_groups,
+                    composite_surface_groups=composite_surface_groups,
+                    anchor_node_groups=anchor_node_groups,
+                    uniform_mesh=uniform_mesh,
+                    fiber_mesh_size=fiber_mesh_size,
+                    matrix_mesh_size=matrix_mesh_size,
+                    boundary_mesh_size=boundary_mesh_size,
+                    interface_refinement_distance=interface_refinement_distance,
+                    boundary_refinement_distance=boundary_refinement_distance,
+                    recombine_prisms=False,
+                    coating=coating,
+                    mesh_controls=mesh_controls,
+                    _force_hex_subdivide=True,
+                )
+
+            per_surf_tuples = [
+                (
+                    sec_t,
+                    pri_t,
+                    np.array([tr[3], tr[7], tr[11]], dtype=np.float64),
+                )
+                for sec_t, pri_t, tr in periodic_surface_pairs
+            ]
+            if not periodic_z and top_surface_tags and bottom_surface_tags:
+                t_z_lock = self._translation_matrix(0.0, 0.0, thickness)
+                mt_z, mb_z = self._get_periodic_surface_mapping(
+                    top_surface_tags,
+                    bottom_surface_tags,
+                    t_z_lock,
+                    max(rve_extent, thickness),
+                )
+                if mt_z:
+                    per_surf_tuples.append(
+                        (mt_z, mb_z, np.array([0.0, 0.0, float(thickness)], dtype=np.float64))
+                    )
+
+            pre_coords_e: Optional[np.ndarray] = None
+            if use_hex_subdivide:
+                pre_coords_e = (
+                    np.asarray(gmsh.model.mesh.getNodes()[1], dtype=np.float64)
+                    .reshape(-1, 3)
+                    .copy()
+                )
+                gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 2)
+                try:
+                    gmsh.model.mesh.refine()
+                finally:
+                    gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
+
+            gmsh.option.setNumber("Mesh.RecombineAll", 0)
+            apply_high_order_and_periodic_sync_3d(
+                mesh_controls,
+                extent=max(rve_extent, thickness),
+                periodic_surface_pairs=per_surf_tuples,
+                used_subdivision=use_hex_subdivide,
+                pre_refine_coords=pre_coords_e,
+                structured_extrusion=True,
+            )
+            if mesh_controls.element_order == 1 and not use_hex_subdivide:
+                self._set_periodic_surface_constraints(periodic_surface_pairs)
+        else:
+            if coating is not None and all_interphase_vol_tags:
+                self._apply_coating_radial_mesh_field(
+                    coating=coating,
+                    fibers=fibers,
+                    interphase_volume_tags=all_interphase_vol_tags,
+                    rve_extent=rve_extent,
+                    mesh_size_factor=mesh_size_factor,
+                    matrix_mesh_size=matrix_mesh_size if not uniform_mesh else None,
+                    uniform_mesh=uniform_mesh,
+                    fiber_mesh_size=fiber_mesh_size,
+                    boundary_mesh_size=boundary_mesh_size,
+                    interface_refinement_distance=interface_refinement_distance,
+                    boundary_refinement_distance=boundary_refinement_distance,
+                    boundaries=boundaries,
+                    thickness=thickness,
+                    fiber_volume_tags=fiber_volume_tags,
+                )
+                # Enforce periodic 1D correspondence on z=0 base curves before structured extrusion
+                self._set_periodic_base_curve_constraints(boundaries, rve_extent, thickness)
+            elif uniform_mesh and mesh_size_factor:
+                gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
+            elif not uniform_mesh:
+                self._apply_material_mesh_sizes(
+                    boundaries,
+                    all_b_points,
+                    thickness,
+                    matrix_volume_tags,
+                    fiber_volume_tags,
+                    rve_extent,
+                    mesh_size_factor,
+                    fiber_mesh_size,
+                    matrix_mesh_size,
+                    boundary_mesh_size,
+                    interface_refinement_distance,
+                    boundary_refinement_distance,
+                    periodic_surface_pairs,
+                )
+
+            gmsh.model.mesh.generate(3)
 
         if visualize_gui:
             gmsh.fltk.run()
 
         if check_periodicity:
-            self._check_periodicity(periodic_surface_pairs, max(rve_extent, thickness))
+            self._check_periodicity(
+                periodic_surface_pairs,
+                max(rve_extent, thickness) * (10.0 if mesh_controls is not None else 1.0),
+            )
 
-        self._set_periodic_surface_constraints(periodic_surface_pairs)
+        if mesh_controls is None:
+            self._set_periodic_surface_constraints(periodic_surface_pairs)
 
-        gmsh.write(self.mesh_name + ".msh")
-        gmsh.write(self.mesh_name + ".vtk")
+        prism_out = PrismDomain3D(boundaries, thickness, periodic_z=bool(periodic_z))
+        helper_stat = _BasePackingMesher3D(self.mesh_name)
+        stats = helper_stat._collect_mesh_statistics(
+            matrix_vol_tags=matrix_volume_tags,
+            inclusion_vol_tags=fiber_volume_tags,
+            interphase_vol_groups=interphase_volume_groups if interphase_volume_groups else None,
+            inclusion_group_name="Fibers",
+        )
+        physical_groups = tuple(
+            (int(dim), gmsh.model.getPhysicalName(dim, tag))
+            for dim, tag in gmsh.model.getPhysicalGroups()
+        )
+        per_pairs_named = [
+            (
+                f"pair_{idx}",
+                sec_t,
+                pri_t,
+                np.array([tr[3], tr[7], tr[11]], dtype=np.float64),
+            )
+            for idx, (sec_t, pri_t, tr) in enumerate(periodic_surface_pairs)
+        ]
+        periodic_max_disc = helper_stat._verify_mesh_periodicity(
+            periodic_pairs=per_pairs_named,
+            extent=float(np.linalg.norm(prism_out.dims)),
+            enforce_raise=False,
+        )
+
+        msh_path = self.mesh_name + ".msh"
+        vtk_path = self.mesh_name + ".vtk"
+        parent_dir = Path(msh_path).parent
+        if str(parent_dir) not in ("", "."):
+            parent_dir.mkdir(parents=True, exist_ok=True)
+        gmsh.option.setNumber("Mesh.Binary", 0)
+        gmsh.write(msh_path)
+        gmsh.write(vtk_path)
+
+        dom_vol = float(prism_out.volume)
+        tot_vol = float(stats["total_volume"])
+        mat_vol = float(stats["matrix_volume"])
+        inc_vol = float(stats["inclusion_volume"])
+        inter_vol = float(stats["interphase_volume"])
+        ext_out = float(np.linalg.norm(prism_out.dims))
+        return Mesh3DResult(
+            msh_path=msh_path,
+            vtk_path=vtk_path,
+            inclusion_group_name="Fibers",
+            num_nodes=int(stats["num_nodes"]),
+            num_elements=int(stats["num_elements"]),
+            matrix_volume=mat_vol,
+            inclusion_volume=inc_vol,
+            total_volume=tot_vol,
+            mesh_volume_fraction=float(stats["mesh_volume_fraction"]),
+            physical_groups=physical_groups,
+            periodic_axes_enforced=prism_out.periodic_axes,
+            periodic_max_discrepancies=periodic_max_disc,
+            void_volume=0.0,
+            void_volume_fraction=0.0,
+            effective_inclusion_vf=inc_vol / dom_vol if dom_vol > 0.0 else 0.0,
+            effective_matrix_vf=mat_vol / dom_vol if dom_vol > 0.0 else 0.0,
+            interphase_volume=inter_vol,
+            interphase_volume_fraction=inter_vol / dom_vol if dom_vol > 0.0 else 0.0,
+            interphase_layer_volumes=tuple(stats["interphase_layer_volumes"]),
+            num_interphase_elements=int(stats["num_interphase_elements"]),
+            phase_volumes=dict(stats["phase_volumes"]),
+            element_order=int(stats["element_order"]),
+            element_types=tuple(stats["element_types"]),
+            element_type_counts=dict(stats["element_type_counts"]),
+            min_element_volume=float(stats["min_element_volume"]),
+            max_element_volume=float(stats["max_element_volume"]),
+            min_jacobian=float(stats["min_jacobian"]),
+            max_jacobian=float(stats["max_jacobian"]),
+            inverted_element_count=int(stats["inverted_element_count"]),
+            periodicity_passed=bool(
+                all(v <= max(ext_out * 1e-5, 1e-12) for v in periodic_max_disc.values())
+            ),
+        )
 
     def _order_boundary_chain(self, boundaries, scale_factor):
         ordered_chain = []
@@ -629,6 +929,14 @@ class GmshMesher3D:
                     (b, b.points[1] * scale_factor, b.points[0] * scale_factor)
                 )
                 current_end = b.points[0] * scale_factor
+
+        signed_area = 0.5 * sum(
+            float(st[0] * en[1] - en[0] * st[1]) for _, st, en in ordered_chain
+        )
+        if signed_area < 0.0:
+            ordered_chain = [
+                (b, en, st) for b, st, en in reversed(ordered_chain)
+            ]
 
         return ordered_chain
 
@@ -1550,6 +1858,7 @@ class GmshMesher3D:
         void_mesh_size: float,
         mirror_across_symmetric,
         coating: Optional[CoatingSpec] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ):
         """Build extruded 3D fiber/matrix prism with subtracted 3D NURBS voids in normalized OCC."""
         from pathlib import Path
@@ -2055,32 +2364,104 @@ class GmshMesher3D:
             coat_tot_t_scaled = coating.total_thickness * scale_factor
             coat_ms_scaled = coat_min_t_scaled / float(max(coating.radial_elements, 1))
 
-        helper._configure_mesh_sizing(
-            extent=1.0,
-            avg_inclusion_radius=_s(feat_r),
-            has_inclusions=bool(fiber_vol_tags or all_inter_vol_set or void_surfs),
-            uniform_mesh=uniform_mesh,
-            mesh_size_factor=_s(mesh_size_factor),
-            inclusion_mesh_size=_s(fiber_mesh_size),
-            void_mesh_size=_s(void_mesh_size),
-            matrix_mesh_size=_s(matrix_mesh_size),
-            boundary_mesh_size=_s(boundary_mesh_size),
-            interface_refinement_distance=_s(interface_refinement_distance),
-            boundary_refinement_distance=_s(boundary_refinement_distance),
-            interface_surfaces=interface_surfs,
-            void_surfaces=void_surfs,
-            exterior_surfaces=sorted(exterior_set),
-            coating_surfaces=coating_surfs if coating_surfs else None,
-            coating_mesh_size=coat_ms_scaled,
-            coating_min_thickness=coat_min_t_scaled,
-            coating_total_thickness=coat_tot_t_scaled,
+        has_inc_v = bool(fiber_vol_tags or all_inter_vol_set or void_surfs)
+        resolved_et3_v = (
+            mesh_controls.resolved_element_type_3d(extruded=True, has_3d_voids=True)
+            if mesh_controls is not None
+            else "tet"
+        )
+        scaled_controls_v = (
+            mesh_controls.scaled(scale_factor) if mesh_controls is not None else None
         )
 
+        if scaled_controls_v is not None:
+            sc_feat = _s(feat_r)
+            auto_norm_h = (
+                float(np.clip(0.4 * sc_feat, 1.0 / 40.0, 1.0 / 6.0))
+                if (has_inc_v and sc_feat is not None and sc_feat > 0.0)
+                else (1.0 / 8.0)
+            )
+            base_norm_h = (
+                _s(mesh_size_factor) if mesh_size_factor is not None else auto_norm_h
+            )
+            from fiber_matrix.models.boundary_3d import BoxDomain3D as _Box3D_s
+
+            norm_dom_s = _Box3D_s(dims=norm_max, origin=(0.0, 0.0, 0.0))
+            configure_gmsh_sizing_3d(
+                scaled_controls_v,
+                base_size=base_norm_h,
+                extent=1.0,
+                domain=norm_dom_s,
+                interface_surfaces=interface_surfs,
+                void_surfaces=void_surfs,
+                exterior_surfaces=sorted(exterior_set),
+                coating_surfaces=coating_surfs if coating_surfs else None,
+                coating_size=coat_ms_scaled,
+                coating_dist_min=0.5 * coat_min_t_scaled if coat_min_t_scaled is not None else 0.0,
+                coating_dist_max=(
+                    max(4.0 * coat_tot_t_scaled, 0.5 * (sc_feat or coat_tot_t_scaled))
+                    if coat_tot_t_scaled is not None
+                    else None
+                ),
+                will_subdivide=(resolved_et3_v == "hex"),
+            )
+        else:
+            helper._configure_mesh_sizing(
+                extent=1.0,
+                avg_inclusion_radius=_s(feat_r),
+                has_inclusions=has_inc_v,
+                uniform_mesh=uniform_mesh,
+                mesh_size_factor=_s(mesh_size_factor),
+                inclusion_mesh_size=_s(fiber_mesh_size),
+                void_mesh_size=_s(void_mesh_size),
+                matrix_mesh_size=_s(matrix_mesh_size),
+                boundary_mesh_size=_s(boundary_mesh_size),
+                interface_refinement_distance=_s(interface_refinement_distance),
+                boundary_refinement_distance=_s(boundary_refinement_distance),
+                interface_surfaces=interface_surfs,
+                void_surfaces=void_surfs,
+                exterior_surfaces=sorted(exterior_set),
+                coating_surfaces=coating_surfs if coating_surfs else None,
+                coating_mesh_size=coat_ms_scaled,
+                coating_min_thickness=coat_min_t_scaled,
+                coating_total_thickness=coat_tot_t_scaled,
+            )
+
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        gmsh.option.setNumber("Mesh.RecombineAll", 0)
+        gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
         gmsh.option.setNumber("Mesh.Algorithm3D", 1)
         gmsh.option.setNumber("Mesh.Optimize", 1)
         helper._generate_3d_mesh_with_periodic_sync(periodic_pairs_norm)
         if periodic_pairs_norm:
             helper._snap_periodic_slave_nodes(periodic_pairs_norm, 1.0)
+
+        per_surf_v = [
+            (max_t, min_t, sh) for _, max_t, min_t, sh in periodic_pairs_norm
+        ]
+        used_subdiv_v = False
+        pre_coords_v: Optional[np.ndarray] = None
+        if scaled_controls_v is not None and resolved_et3_v == "hex":
+            pre_coords_v = (
+                np.asarray(gmsh.model.mesh.getNodes()[1], dtype=np.float64)
+                .reshape(-1, 3)
+                .copy()
+            )
+            gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 2)
+            try:
+                gmsh.model.mesh.refine()
+                used_subdiv_v = True
+            finally:
+                gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
+
+        if scaled_controls_v is not None:
+            apply_high_order_and_periodic_sync_3d(
+                scaled_controls_v,
+                extent=1.0,
+                periodic_surface_pairs=per_surf_v,
+                used_subdivision=used_subdiv_v,
+                pre_refine_coords=pre_coords_v,
+            )
 
         # 8. Restore physical coordinates
         inv_scale = 1.0 / scale_factor
@@ -2155,4 +2536,15 @@ class GmshMesher3D:
             interphase_layer_volumes=tuple(stats["interphase_layer_volumes"]),
             num_interphase_elements=int(stats["num_interphase_elements"]),
             phase_volumes=dict(stats["phase_volumes"]),
+            element_order=int(stats["element_order"]),
+            element_types=tuple(stats["element_types"]),
+            element_type_counts=dict(stats["element_type_counts"]),
+            min_element_volume=float(stats["min_element_volume"]),
+            max_element_volume=float(stats["max_element_volume"]),
+            min_jacobian=float(stats["min_jacobian"]),
+            max_jacobian=float(stats["max_jacobian"]),
+            inverted_element_count=int(stats["inverted_element_count"]),
+            periodicity_passed=bool(
+                all(v <= max(extent * 1e-5, 1e-12) for v in periodic_max_disc.values())
+            ),
         )

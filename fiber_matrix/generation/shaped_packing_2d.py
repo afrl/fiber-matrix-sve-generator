@@ -14,15 +14,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from fiber_matrix.models.boundary import BoundaryType, LinearBoundary
 from fiber_matrix.models.cross_section import (
     CrossSection2D,
+    _is_simple_polygon,
     _point_in_polygon_batch,
     _polygon_signed_area_and_centroid,
+    _segments_properly_intersect,
 )
 
 
@@ -197,7 +199,7 @@ def _extract_periodic_shifts(
             vec = b.get_periodic_vector()
             if vec is not None:
                 v = np.asarray(vec, dtype=np.float64)
-                if float(np.linalg.norm(v)) > 1e-12:
+                if float(np.linalg.norm(v)) > 1e-30:
                     raw_vecs.append(v)
 
     zero = np.zeros(2, dtype=np.float64)
@@ -248,7 +250,8 @@ def _wrap_point_in_boundaries(
         moved = False
         for b in periodic_b:
             sd = b.get_signed_distance(p)
-            if sd < -1e-12:
+            wrap_tol = max(1e-12 * float(b.get_length()), 1e-30)
+            if sd < -wrap_tol:
                 vec = b.get_periodic_vector()
                 if vec is not None:
                     p = p + np.asarray(vec, dtype=np.float64)
@@ -257,6 +260,167 @@ def _wrap_point_in_boundaries(
         if not moved:
             break
     return p
+
+
+def _resolve_min_gap_and_distance(
+    min_gap: float = 0.0,
+    min_distance: Optional[float] = None,
+) -> float:
+    """Validate and resolve ``min_gap`` and optional ``min_distance`` override."""
+    if (
+        isinstance(min_gap, (bool, np.bool_))
+        or not math.isfinite(float(min_gap))
+        or float(min_gap) < 0.0
+    ):
+        raise ValueError(f"min_gap must be finite and >= 0, got {min_gap!r}.")
+    g = float(min_gap)
+    if min_distance is None:
+        return g
+    if (
+        isinstance(min_distance, (bool, np.bool_))
+        or not math.isfinite(float(min_distance))
+        or float(min_distance) < 0.0
+    ):
+        raise ValueError(
+            f"min_distance must be finite and >= 0, got {min_distance!r}."
+        )
+    d = float(min_distance)
+    if g > 0.0 and not math.isclose(g, d, rel_tol=1e-12, abs_tol=1e-15):
+        raise ValueError(
+            f"Conflicting min_gap={min_gap!r} and min_distance={min_distance!r} provided."
+        )
+    return d
+
+
+def _compute_required_max_ring(
+    boundaries: Sequence[LinearBoundary],
+    max_bounding_r: float,
+    min_distance: float,
+) -> int:
+    """Compute periodic lattice ring count needed to cover ``2 * max_bounding_r + min_distance``."""
+    spans: List[float] = []
+    for b in boundaries:
+        if b.type == BoundaryType.PERIODIC and b.pair is not None:
+            pv = b.get_periodic_vector()
+            if pv is not None:
+                plen = float(np.linalg.norm(pv))
+                if plen > 1e-30:
+                    spans.append(plen)
+    if not spans:
+        return 1
+    min_span = min(spans)
+    reach = 2.0 * max(0.0, float(max_bounding_r)) + max(0.0, float(min_distance))
+    return max(1, int(math.ceil(reach / max(min_span, 1e-30))))
+
+
+def _is_convex_ccw_polygon(verts: np.ndarray) -> bool:
+    """Return True if CCW polygon ``verts`` has no reflex interior angles."""
+    n = verts.shape[0]
+    if n < 3:
+        return False
+    prev_v = np.roll(verts, 1, axis=0)
+    next_v = np.roll(verts, -1, axis=0)
+    e1 = verts - prev_v
+    e2 = next_v - verts
+    cross = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    scale = max(float(np.max(np.linalg.norm(e1, axis=1))), 1e-15)
+    return bool(np.all(cross >= -1e-11 * scale * scale))
+
+
+def _closest_points_to_segment(
+    query_pts: np.ndarray, p0: np.ndarray, p1: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return ``(dists, closest_pts)`` from ``(M, 2)`` ``query_pts`` to segment ``[p0, p1]``."""
+    seg = p1 - p0
+    seg_len2 = float(np.dot(seg, seg))
+    if seg_len2 <= 1e-30:
+        diff = query_pts - p0[np.newaxis, :]
+        return np.linalg.norm(diff, axis=1), np.tile(p0, (len(query_pts), 1))
+    t = ((query_pts - p0[np.newaxis, :]) @ seg) / seg_len2
+    t = np.clip(t, 0.0, 1.0)
+    proj = p0[np.newaxis, :] + t[:, np.newaxis] * seg[np.newaxis, :]
+    dists = np.linalg.norm(query_pts - proj, axis=1)
+    return dists, proj
+
+
+def _segment_crosses_or_inside_polygon(
+    p0: np.ndarray, p1: np.ndarray, poly: np.ndarray
+) -> bool:
+    """Return True if segment ``[p0, p1]`` intersects any edge of ``poly`` or lies inside ``poly``."""
+    mid = 0.5 * (p0 + p1)
+    if np.any(_point_in_polygon_batch(np.vstack((p0, p1, mid)), poly)):
+        return True
+    a1 = poly
+    a2 = np.roll(poly, -1, axis=0)
+    r = a2 - a1
+    s = p1 - p0
+    r_len = np.linalg.norm(r, axis=1)
+    s_len = float(np.linalg.norm(s))
+    area_scale = r_len * s_len
+    denom = r[:, 0] * s[1] - r[:, 1] * s[0]
+    qp = p0[np.newaxis, :] - a1
+    non_par = (area_scale > 0.0) & (np.abs(denom) > 1e-12 * area_scale)
+    safe_d = np.where(non_par, denom, 1.0)
+    t = (qp[:, 0] * s[1] - qp[:, 1] * s[0]) / safe_d
+    u = (qp[:, 0] * r[:, 1] - qp[:, 1] * r[:, 0]) / safe_d
+    if np.any(non_par & (t >= -1e-12) & (t <= 1.0 + 1e-12) & (u >= -1e-12) & (u <= 1.0 + 1e-12)):
+        return True
+    return False
+
+
+def _triangulate_ccw_polygon_2d(verts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Ear-clipping triangulation of a simple CCW 2D polygon returning ``(tris, areas)``."""
+    n = len(verts)
+    idx_list = list(range(n))
+    tris: List[Tuple[int, int, int]] = []
+
+    def _cross2(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+        return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+    def _pt_in_tri(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+        c1 = _cross2(a, b, p)
+        c2 = _cross2(b, c, p)
+        c3 = _cross2(c, a, p)
+        return c1 >= -1e-14 and c2 >= -1e-14 and c3 >= -1e-14
+
+    guard = 0
+    while len(idx_list) > 3 and guard < n * n + 10:
+        guard += 1
+        ear_found = False
+        m = len(idx_list)
+        for k in range(m):
+            i_prev = idx_list[(k - 1) % m]
+            i_curr = idx_list[k]
+            i_next = idx_list[(k + 1) % m]
+            a, b, c = verts[i_prev], verts[i_curr], verts[i_next]
+            if _cross2(a, b, c) <= 1e-15:
+                continue
+            if any(
+                _pt_in_tri(verts[j], a, b, c)
+                for j in idx_list
+                if j not in (i_prev, i_curr, i_next)
+            ):
+                continue
+            tris.append((i_prev, i_curr, i_next))
+            idx_list.pop(k)
+            ear_found = True
+            break
+        if not ear_found:
+            for k in range(1, len(idx_list) - 1):
+                tris.append((idx_list[0], idx_list[k], idx_list[k + 1]))
+            idx_list = []
+            break
+    if len(idx_list) == 3:
+        tris.append((idx_list[0], idx_list[1], idx_list[2]))
+    tri_arr = np.asarray(tris, dtype=np.int64)
+    a = verts[tri_arr[:, 0]]
+    b = verts[tri_arr[:, 1]]
+    c = verts[tri_arr[:, 2]]
+    areas = 0.5 * np.abs(
+        (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1])
+        - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    )
+    return tri_arr, areas
 
 
 # ----------------------------------------------------------------------
@@ -302,12 +466,16 @@ def _closest_points_to_polygon_edges(
     return dists, closest_pts, outward_normals
 
 
-def _detect_edge_crossings(
+def _crossing_penetration_depth_2d(
     poly_a: np.ndarray, poly_b: np.ndarray, tol: float = 1e-12
-) -> Tuple[bool, Optional[np.ndarray]]:
-    """Vectorized segment-segment intersection test between closed polygons ``poly_a`` and ``poly_b``.
+) -> Tuple[bool, float, Optional[np.ndarray]]:
+    """Scale-invariant edge-crossing detection and exact interior chord penetration depth.
 
-    Returns ``(has_crossing, mean_intersection_point)``.
+    Even when two polygons cross in a ``'+'`` or ``'X'`` configuration with zero
+    vertices of either polygon inside the other, sub-intervals of crossing edges
+    between consecutive intersection parameters pass through the opposite polygon's
+    interior. Evaluating sub-interval midpoints recovers the true physical penetration
+    depth at any spatial scale.
     """
     a1 = poly_a  # (N, 2)
     a2 = np.roll(poly_a, -1, axis=0)
@@ -317,24 +485,75 @@ def _detect_edge_crossings(
     r = a2 - a1  # (N, 2)
     s = b2 - b1  # (M, 2)
 
-    # denom[i, j] = r[i] x s[j]
+    r_len = np.linalg.norm(r, axis=1)[:, np.newaxis]
+    s_len = np.linalg.norm(s, axis=1)[np.newaxis, :]
+    area_scale = r_len * s_len
+
     denom = r[:, 0:1] * s[np.newaxis, :, 1] - r[:, 1:2] * s[np.newaxis, :, 0]
     qp_x = b1[np.newaxis, :, 0] - a1[:, 0:1]
     qp_y = b1[np.newaxis, :, 1] - a1[:, 1:2]
 
-    non_parallel = np.abs(denom) > tol
+    non_parallel = (area_scale > 0.0) & (np.abs(denom) > tol * area_scale)
     safe_denom = np.where(non_parallel, denom, 1.0)
     t = (qp_x * s[np.newaxis, :, 1] - qp_y * s[np.newaxis, :, 0]) / safe_denom
     u = (qp_x * r[:, 1:2] - qp_y * r[:, 0:1]) / safe_denom
 
     hit = non_parallel & (t >= -tol) & (t <= 1.0 + tol) & (u >= -tol) & (u <= 1.0 + tol)
     if not np.any(hit):
-        return False, None
+        return False, 0.0, None
 
     ii, jj = np.nonzero(hit)
     t_hit = np.clip(t[ii, jj], 0.0, 1.0)
+    u_hit = np.clip(u[ii, jj], 0.0, 1.0)
     pts = a1[ii] + t_hit[:, np.newaxis] * r[ii]
-    return True, np.mean(pts, axis=0)
+    mean_pt = np.mean(pts, axis=0)
+
+    # Sample sub-segment midpoints along crossing edges of A and B to measure true penetration
+    sub_a_list: List[np.ndarray] = []
+    for edge_i in np.unique(ii):
+        ts = np.sort(np.concatenate(([0.0, 1.0], t_hit[ii == edge_i])))
+        dt = np.diff(ts)
+        valid = dt > 1e-9
+        if np.any(valid):
+            mids = 0.5 * (ts[:-1][valid] + ts[1:][valid])
+            sub_a_list.append(a1[edge_i][np.newaxis, :] + mids[:, np.newaxis] * r[edge_i][np.newaxis, :])
+
+    sub_b_list: List[np.ndarray] = []
+    for edge_j in np.unique(jj):
+        us = np.sort(np.concatenate(([0.0, 1.0], u_hit[jj == edge_j])))
+        du = np.diff(us)
+        valid = du > 1e-9
+        if np.any(valid):
+            mids = 0.5 * (us[:-1][valid] + us[1:][valid])
+            sub_b_list.append(b1[edge_j][np.newaxis, :] + mids[:, np.newaxis] * s[edge_j][np.newaxis, :])
+
+    pen_depth = 0.0
+    if sub_a_list:
+        sub_a = np.vstack(sub_a_list)
+        in_b_sub = _point_in_polygon_batch(sub_a, poly_b)
+        if np.any(in_b_sub):
+            da_sub, _, _ = _closest_points_to_polygon_edges(sub_a[in_b_sub], poly_b)
+            pen_depth = max(pen_depth, float(np.max(da_sub)))
+
+    if sub_b_list:
+        sub_b = np.vstack(sub_b_list)
+        in_a_sub = _point_in_polygon_batch(sub_b, poly_a)
+        if np.any(in_a_sub):
+            db_sub, _, _ = _closest_points_to_polygon_edges(sub_b[in_a_sub], poly_a)
+            pen_depth = max(pen_depth, float(np.max(db_sub)))
+
+    return True, float(pen_depth), mean_pt
+
+
+def _detect_edge_crossings(
+    poly_a: np.ndarray, poly_b: np.ndarray, tol: float = 1e-12
+) -> Tuple[bool, Optional[np.ndarray]]:
+    """Scale-invariant segment-segment intersection test between closed polygons ``poly_a`` and ``poly_b``.
+
+    Returns ``(has_crossing, mean_intersection_point)``.
+    """
+    has_cross, _, mean_pt = _crossing_penetration_depth_2d(poly_a, poly_b, tol=tol)
+    return has_cross, mean_pt
 
 
 def _compute_polygon_pair_contact(
@@ -409,12 +628,12 @@ def _compute_polygon_pair_contact(
             n_vec = vec / vlen if vlen > 1e-14 else -norm_a_out[idx]
         contacts.append((q, n_vec, depth))
 
-    # Check edge-edge crossings (catches thin crossing corners with no interior vertices)
+    # Check edge-edge crossings (catches crossing polygons with zero interior vertices)
     if not np.any(in_b) and not np.any(in_a):
-        has_cross, x_pt = _detect_edge_crossings(poly_a, poly_b)
+        has_cross, cross_pen, x_pt = _crossing_penetration_depth_2d(poly_a, poly_b)
         if has_cross:
-            # Estimate penetration from edge proximity + min_gap
-            est_depth = max(min_gap, 0.05 * max(float(np.min(d_a)), float(np.min(d_b)), 1e-4))
+            char_len = max(float(np.max(d_a)), float(np.max(d_b)), 1e-30)
+            est_depth = max(cross_pen, min_gap, 1e-4 * char_len)
             min_sd = min(min_sd, -est_depth)
             assert x_pt is not None
             contacts.append((x_pt, fallback_n, est_depth + min_gap))
@@ -453,14 +672,32 @@ class ShapedFiberPackingSolver2D:
         boundaries: Sequence[LinearBoundary],
         *,
         min_gap: float = 0.0,
+        min_distance: Optional[float] = None,
+        wall_clearance: Optional[float] = None,
         max_iterations: int = 1200,
         tol: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> ShapedPackingResult2D:
         """Relax ``(x, y, theta)`` poses until all overlaps and boundary violations are resolved."""
+        gap = _resolve_min_gap_and_distance(min_gap=min_gap, min_distance=min_distance)
+        if wall_clearance is not None:
+            if (
+                isinstance(wall_clearance, (bool, np.bool_))
+                or not math.isfinite(float(wall_clearance))
+                or float(wall_clearance) < 0.0
+            ):
+                raise ValueError(
+                    f"wall_clearance must be finite and >= 0, got {wall_clearance!r}."
+                )
+
         fiber_list = list(fibers)
         n = len(fiber_list)
-        rve_area = _compute_rve_area(boundaries)
+        rve_verts = _boundary_polygon_vertices(boundaries)
+        rve_is_convex = _is_convex_ccw_polygon(rve_verts)
+        has_periodic = any(
+            b.type == BoundaryType.PERIODIC and b.pair is not None for b in boundaries
+        )
+        rve_area = abs(_polygon_signed_area_and_centroid(rve_verts)[0])
         total_fiber_area = sum(f.section.area for f in fiber_list)
         area_fraction = total_fiber_area / rve_area if rve_area > 0.0 else 0.0
 
@@ -476,17 +713,16 @@ class ShapedFiberPackingSolver2D:
                 passed=True,
             )
 
-        gap = float(min_gap)
-        if not math.isfinite(gap) or gap < 0.0:
-            raise ValueError(f"min_gap must be finite and >= 0, got {min_gap!r}.")
-
         avg_r = float(np.mean([f.bounding_radius for f in fiber_list]))
-        pen_tol = float(tol) if tol is not None else max(1e-6 * avg_r, 1e-12)
-        shifts = _extract_periodic_shifts(boundaries, max_ring=1)
+        max_r = float(max(f.bounding_radius for f in fiber_list))
+        pen_tol = float(tol) if tol is not None else max(1e-6 * avg_r, 1e-30)
+        safety_pad = max(2e-4 * avg_r, 2e-3 * gap)
+        max_ring = _compute_required_max_ring(boundaries, max_r, gap + safety_pad)
+        shifts = _extract_periodic_shifts(boundaries, max_ring=max_ring)
         rng = np.random.default_rng(seed)
 
         # Compute exact chordal sagitta padding per fiber so enforcing eff_gap on the
-        # solver's n_contour_pts polyline guarantees clearance >= min_gap on the true smooth curve.
+        # solver's n_contour_pts polyline guarantees clearance >= gap on the true smooth curve.
         sagittas = np.zeros(n, dtype=np.float64)
         for i, f in enumerate(fiber_list):
             if not f.section.is_polygonal:
@@ -543,7 +779,7 @@ class ShapedFiberPackingSolver2D:
                     amin_j_base = aabb_mins[j]
                     amax_j_base = aabb_maxs[j]
                     rj = b_radii[j]
-                    eff_gap = gap + float(sagittas[i] + sagittas[j])
+                    eff_gap = gap + float(sagittas[i] + sagittas[j]) + safety_pad
                     r_sum = ri + rj + eff_gap
 
                     for sh in shifts:
@@ -658,38 +894,147 @@ class ShapedFiberPackingSolver2D:
                             contact_counts[j] += 1
 
             # 2. Non-periodic boundary enforcement (FINITE & SYMMETRIC)
-            for b in boundaries:
-                if b.type == BoundaryType.PERIODIC:
-                    continue
-                inward_n = np.asarray(b.get_move_vector(), dtype=np.float64)
-                p0_b = np.asarray(b.points[0], dtype=np.float64)
+            if rve_is_convex:
+                for b in boundaries:
+                    if b.type == BoundaryType.PERIODIC:
+                        continue
+                    inward_n = np.asarray(b.get_move_vector(), dtype=np.float64)
+                    p0_b = np.asarray(b.points[0], dtype=np.float64)
+                    base_wgap = (
+                        float(wall_clearance)
+                        if wall_clearance is not None
+                        else 0.5 * gap
+                    )
+                    if b.type == BoundaryType.SYMMETRIC:
+                        base_wgap = max(base_wgap, 0.5 * gap)
+                    for i in range(n):
+                        wall_gap = base_wgap + float(sagittas[i]) + 0.5 * safety_pad
+                        pi = polys[i]
+                        ci = fiber_list[i].center
+                        sds = (pi - p0_b[np.newaxis, :]) @ inward_n
+                        min_sd_b = float(np.min(sds))
+                        if min_sd_b < wall_gap - pen_tol:
+                            viol = wall_gap - min_sd_b
+                            if viol > iter_max_bnd:
+                                iter_max_bnd = viol
+                            bad = np.nonzero(sds < wall_gap)[0]
+                            depths = wall_gap - sds[bad]
+                            w_b = depths / max(float(np.sum(depths)), 1e-30)
+                            dx_acc[i] += self.eta_trans * viol * inward_n
+                            tau_b = 0.0
+                            for idx_v, wk in zip(bad, w_b):
+                                rv = pi[idx_v] - ci
+                                imp = viol * inward_n
+                                tau_b += wk * float(rv[0] * imp[1] - rv[1] * imp[0])
+                            dth_acc[i] += float(
+                                np.clip(
+                                    self.eta_rot * (areas[i] * tau_b) / max(j_vals[i], 1e-30),
+                                    -self.theta_max,
+                                    self.theta_max,
+                                )
+                            )
+                            contact_counts[i] += 1
+            else:
+                # Exact non-convex polygon boundary handling: point-in-polygon + segment distances
                 for i in range(n):
-                    wall_gap = 0.5 * gap + float(sagittas[i])
                     pi = polys[i]
                     ci = fiber_list[i].center
-                    sds = (pi - p0_b[np.newaxis, :]) @ inward_n
-                    min_sd_b = float(np.min(sds))
-                    if min_sd_b < wall_gap - pen_tol:
-                        viol = wall_gap - min_sd_b
-                        if viol > iter_max_bnd:
-                            iter_max_bnd = viol
-                        bad = np.nonzero(sds < wall_gap)[0]
-                        depths = wall_gap - sds[bad]
-                        w_b = depths / max(float(np.sum(depths)), 1e-30)
-                        dx_acc[i] += self.eta_trans * viol * inward_n
-                        tau_b = 0.0
-                        for idx_v, wk in zip(bad, w_b):
-                            rv = pi[idx_v] - ci
-                            imp = viol * inward_n
-                            tau_b += wk * float(rv[0] * imp[1] - rv[1] * imp[0])
-                        dth_acc[i] += float(
-                            np.clip(
-                                self.eta_rot * (areas[i] * tau_b) / max(j_vals[i], 1e-30),
-                                -self.theta_max,
-                                self.theta_max,
+                    base_wgap = (
+                        float(wall_clearance)
+                        if wall_clearance is not None
+                        else 0.5 * gap
+                    )
+                    wall_gap = base_wgap + float(sagittas[i]) + 0.5 * safety_pad
+
+                    if not has_periodic:
+                        in_rve = _point_in_polygon_batch(pi, rve_verts)
+                        if not np.all(in_rve):
+                            d_out, q_out, norm_out = _closest_points_to_polygon_edges(
+                                pi[~in_rve], rve_verts
                             )
+                            out_pts = pi[~in_rve]
+                            for p_v, d_v, q_v, n_o in zip(
+                                out_pts, d_out, q_out, norm_out
+                            ):
+                                viol = wall_gap + float(d_v)
+                                if viol > iter_max_bnd:
+                                    iter_max_bnd = viol
+                                vec = q_v - p_v
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else -n_o
+                                imp = viol * push_n
+                                dx_acc[i] += self.eta_trans * imp
+                                rv = p_v - ci
+                                tau_v = float(rv[0] * imp[1] - rv[1] * imp[0])
+                                dth_acc[i] += float(
+                                    np.clip(
+                                        self.eta_rot
+                                        * (areas[i] * tau_v)
+                                        / max(j_vals[i], 1e-30),
+                                        -self.theta_max,
+                                        self.theta_max,
+                                    )
+                                )
+                                contact_counts[i] += 1
+
+                    for b in boundaries:
+                        if b.type == BoundaryType.PERIODIC:
+                            continue
+                        b_wgap = (
+                            max(wall_gap, 0.5 * gap + float(sagittas[i]) + 0.5 * safety_pad)
+                            if b.type == BoundaryType.SYMMETRIC
+                            else wall_gap
                         )
-                        contact_counts[i] += 1
+                        p0_b = np.asarray(b.points[0], dtype=np.float64)
+                        p1_b = np.asarray(b.points[1], dtype=np.float64)
+                        inward_n = np.asarray(b.get_move_vector(), dtype=np.float64)
+
+                        d_seg, q_seg = _closest_points_to_segment(pi, p0_b, p1_b)
+                        # Also check boundary endpoints to polygon edges (catches reflex RVE vertices!)
+                        d_ep, q_ep, _ = _closest_points_to_polygon_edges(
+                            np.vstack((p0_b, p1_b)), pi
+                        )
+                        crossed = _segment_crosses_or_inside_polygon(p0_b, p1_b, pi)
+
+                        min_d = min(float(np.min(d_seg)), float(np.min(d_ep)))
+                        if crossed:
+                            min_d = -max(min_d, 1e-3 * avg_r)
+
+                        if min_d < b_wgap - pen_tol:
+                            viol = b_wgap - min_d
+                            if viol > iter_max_bnd:
+                                iter_max_bnd = viol
+                            if crossed:
+                                push_n = inward_n
+                                pc = 0.5 * (p0_b + p1_b)
+                            elif float(np.min(d_ep)) < float(np.min(d_seg)):
+                                k_ep = int(np.argmin(d_ep))
+                                ep_pt = p0_b if k_ep == 0 else p1_b
+                                pc = q_ep[k_ep]
+                                vec = pc - ep_pt
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else inward_n
+                            else:
+                                k_v = int(np.argmin(d_seg))
+                                pc = pi[k_v]
+                                vec = pc - q_seg[k_v]
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else inward_n
+
+                            imp = viol * push_n
+                            dx_acc[i] += self.eta_trans * imp
+                            rv = pc - ci
+                            tau_b = float(rv[0] * imp[1] - rv[1] * imp[0])
+                            dth_acc[i] += float(
+                                np.clip(
+                                    self.eta_rot
+                                    * (areas[i] * tau_b)
+                                    / max(j_vals[i], 1e-30),
+                                    -self.theta_max,
+                                    self.theta_max,
+                                )
+                            )
+                            contact_counts[i] += 1
 
             max_pen = iter_max_pen
             max_bnd = iter_max_bnd
@@ -764,13 +1109,31 @@ def verify_shaped_packing_2d(
     boundaries: Sequence[LinearBoundary],
     *,
     min_gap: float = 0.0,
+    min_distance: Optional[float] = None,
+    wall_clearance: Optional[float] = None,
     n_pts: int = 96,
     tol: Optional[float] = None,
 ) -> ShapedVerificationReport2D:
     """Independently verify zero contour overlap, zero edge crossings, and clearance across periodic images."""
+    gap = _resolve_min_gap_and_distance(min_gap=min_gap, min_distance=min_distance)
+    if wall_clearance is not None:
+        if (
+            isinstance(wall_clearance, (bool, np.bool_))
+            or not math.isfinite(float(wall_clearance))
+            or float(wall_clearance) < 0.0
+        ):
+            raise ValueError(
+                f"wall_clearance must be finite and >= 0, got {wall_clearance!r}."
+            )
+
     fiber_list = list(fibers)
     n = len(fiber_list)
-    rve_area = _compute_rve_area(boundaries)
+    rve_verts = _boundary_polygon_vertices(boundaries)
+    rve_is_convex = _is_convex_ccw_polygon(rve_verts)
+    has_periodic = any(
+        b.type == BoundaryType.PERIODIC and b.pair is not None for b in boundaries
+    )
+    rve_area = abs(_polygon_signed_area_and_centroid(rve_verts)[0])
     area_fraction = sum(f.section.area for f in fiber_list) / rve_area if rve_area > 0.0 else 0.0
 
     if n == 0:
@@ -786,19 +1149,18 @@ def verify_shaped_packing_2d(
         )
 
     avg_r = float(np.mean([f.bounding_radius for f in fiber_list]))
-    check_tol = float(tol) if tol is not None else max(1e-5 * avg_r, 1e-11)
-    shifts = _extract_periodic_shifts(boundaries, max_ring=1)
+    max_r = float(max(f.bounding_radius for f in fiber_list))
+    check_tol = float(tol) if tol is not None else max(1e-5 * avg_r, 1e-30)
+    max_ring = _compute_required_max_ring(boundaries, max_r, gap)
+    shifts = _extract_periodic_shifts(boundaries, max_ring=max_ring)
 
     polys = [f.world_outer_polygon(n_pts) for f in fiber_list]
-    aabb_mins = [p.min(axis=0) for p in polys]
-    aabb_maxs = [p.max(axis=0) for p in polys]
 
     min_clear = math.inf
     max_pen = 0.0
     max_bnd = 0.0
     overlap_pairs = 0
     crossing_pairs = 0
-    gap = float(min_gap)
 
     for i in range(n):
         pi = polys[i]
@@ -808,10 +1170,10 @@ def verify_shaped_packing_2d(
             pj_base = polys[j]
             rj = fiber_list[j].bounding_radius
             for sh in shifts:
-                is_zero = float(np.linalg.norm(sh)) <= 1e-15
+                is_zero = float(np.linalg.norm(sh)) <= 1e-30
                 if i == j and is_zero:
                     continue
-                if i == j and (sh[0] < -1e-15 or (abs(sh[0]) <= 1e-15 and sh[1] < -1e-15)):
+                if i == j and (sh[0] < -1e-30 or (abs(sh[0]) <= 1e-30 and sh[1] < -1e-30)):
                     continue
 
                 cj = fiber_list[j].center + sh
@@ -830,10 +1192,10 @@ def verify_shaped_packing_2d(
                 sd_b = np.where(in_a, -d_b, d_b)
                 pair_sd = min(float(np.min(sd_a)), float(np.min(sd_b)))
 
-                has_cross, _ = _detect_edge_crossings(pi, pj, tol=1e-11)
+                has_cross, cross_pen, _ = _crossing_penetration_depth_2d(pi, pj, tol=1e-11)
                 if has_cross:
                     crossing_pairs += 1
-                    pair_sd = min(pair_sd, -1e-9 * avg_r)
+                    pair_sd = min(pair_sd, -max(cross_pen, 1e-6 * avg_r))
 
                 if pair_sd < min_clear:
                     min_clear = pair_sd
@@ -844,25 +1206,64 @@ def verify_shaped_packing_2d(
                     if pen > max_pen:
                         max_pen = max(pen, 0.0)
 
-    # Check non-periodic boundaries
-    wall_gap = 0.5 * gap
-    for b in boundaries:
-        if b.type == BoundaryType.PERIODIC:
-            continue
-        inward_n = np.asarray(b.get_move_vector(), dtype=np.float64)
-        p0_b = np.asarray(b.points[0], dtype=np.float64)
+    # Check non-periodic boundaries (convex & non-convex polygons)
+    base_wall_gap = float(wall_clearance) if wall_clearance is not None else 0.5 * gap
+    if rve_is_convex:
+        for b in boundaries:
+            if b.type == BoundaryType.PERIODIC:
+                continue
+            b_wgap = (
+                max(base_wall_gap, 0.5 * gap)
+                if b.type == BoundaryType.SYMMETRIC
+                else base_wall_gap
+            )
+            inward_n = np.asarray(b.get_move_vector(), dtype=np.float64)
+            p0_b = np.asarray(b.points[0], dtype=np.float64)
+            for i in range(n):
+                sds = (polys[i] - p0_b[np.newaxis, :]) @ inward_n
+                min_sd_b = float(np.min(sds))
+                if min_sd_b < b_wgap - check_tol:
+                    max_bnd = max(max_bnd, b_wgap - min_sd_b)
+    else:
         for i in range(n):
-            sds = (polys[i] - p0_b[np.newaxis, :]) @ inward_n
-            min_sd_b = float(np.min(sds))
-            if min_sd_b < wall_gap - check_tol:
-                max_bnd = max(max_bnd, wall_gap - min_sd_b)
+            pi = polys[i]
+            if not has_periodic:
+                in_rve = _point_in_polygon_batch(pi, rve_verts)
+                if not np.all(in_rve):
+                    d_out, _, _ = _closest_points_to_polygon_edges(
+                        pi[~in_rve], rve_verts
+                    )
+                    max_bnd = max(max_bnd, base_wall_gap + float(np.max(d_out)))
+            for b in boundaries:
+                if b.type == BoundaryType.PERIODIC:
+                    continue
+                b_wgap = (
+                    max(base_wall_gap, 0.5 * gap)
+                    if b.type == BoundaryType.SYMMETRIC
+                    else base_wall_gap
+                )
+                p0_b = np.asarray(b.points[0], dtype=np.float64)
+                p1_b = np.asarray(b.points[1], dtype=np.float64)
+                d_seg, _ = _closest_points_to_segment(pi, p0_b, p1_b)
+                d_ep, _, _ = _closest_points_to_polygon_edges(
+                    np.vstack((p0_b, p1_b)), pi
+                )
+                min_d = min(float(np.min(d_seg)), float(np.min(d_ep)))
+                if _segment_crosses_or_inside_polygon(p0_b, p1_b, pi):
+                    min_d = -max(min_d, 1e-6 * avg_r)
+                if min_d < b_wgap - check_tol:
+                    max_bnd = max(max_bnd, b_wgap - min_d)
 
     passed = (
         overlap_pairs == 0
         and crossing_pairs == 0
         and max_pen <= check_tol
         and max_bnd <= check_tol
-        and min_clear >= gap - check_tol
+        and (
+            min_clear >= gap - check_tol
+            if (n >= 2 or has_periodic)
+            else True
+        )
     )
     return ShapedVerificationReport2D(
         passed=passed,
@@ -914,14 +1315,17 @@ class ShapedFiberRVE2D:
             b.index = i
             boundaries.append(b)
         for i in range(n):
-            if boundaries[i].type != BoundaryType.PERIODIC:
-                continue
             for j in range(i + 1, n):
-                if boundaries[j].type == BoundaryType.PERIODIC and boundaries[i].is_pair(
-                    boundaries[j]
-                ):
+                if boundaries[i].is_pair(boundaries[j]):
                     boundaries[i].pair = boundaries[j]
                     boundaries[j].pair = boundaries[i]
+                    if (
+                        boundaries[i].type == BoundaryType.PERIODIC
+                        or boundaries[j].type == BoundaryType.PERIODIC
+                    ) and boundaries[i].type != boundaries[j].type:
+                        raise ValueError(
+                            "One boundary of a pair was periodic but the other was not."
+                        )
         self.boundaries = boundaries
 
     @staticmethod
@@ -978,16 +1382,18 @@ class ShapedFiberRVE2D:
                     candidates.append(pt)
         rng.shuffle(candidates)
 
+        tris, tri_areas = _triangulate_ccw_polygon_2d(verts)
+        tri_probs = tri_areas / max(float(np.sum(tri_areas)), 1e-30)
+
         for idx, sec in enumerate(sec_list):
             if idx < len(candidates):
                 pos = candidates[idx]
             else:
-                pos = np.mean(verts, axis=0)
-                for _ in range(200):
-                    cand = rng.uniform(lo, hi)
-                    if bool(_point_in_polygon_batch(cand[np.newaxis, :], verts)[0]):
-                        pos = cand
-                        break
+                t_choice = int(rng.choice(len(tris), p=tri_probs))
+                tv = verts[tris[t_choice]]
+                sr1 = math.sqrt(float(rng.random()))
+                r2 = float(rng.random())
+                pos = (1.0 - sr1) * tv[0] + sr1 * (1.0 - r2) * tv[1] + sr1 * r2 * tv[2]
             angle = float(rng.uniform(0.0, 2.0 * math.pi))
             fibers.append(ShapedFiber2D(index=idx, center=pos, angle=angle, section=sec))
         return fibers
@@ -1070,10 +1476,67 @@ class ShapedFiberRVE2D:
         self.packing_result = None
         return self.rve_dims
 
+    def initialize_polygon_rve(
+        self,
+        vertices: Sequence[Sequence[float]],
+        num_fibers: Optional[int] = None,
+        section: Optional[CrossSection2D] = None,
+        *,
+        sections: Optional[Sequence[CrossSection2D]] = None,
+        vf: Optional[float] = 0.40,
+        boundary_type: Union[BoundaryType, Sequence[BoundaryType]] = BoundaryType.FINITE,
+        seed: Optional[int] = None,
+    ) -> List[float]:
+        """Initialize a general (convex or non-convex) simple polygon 2D RVE."""
+        pts = [np.asarray(v, dtype=np.float64).copy() for v in vertices]
+        if len(pts) < 3:
+            raise ValueError("Polygon RVE requires at least 3 vertices.")
+        if any(p.shape != (2,) or not np.all(np.isfinite(p)) for p in pts):
+            raise ValueError("Each polygon vertex must be a finite 2D coordinate [x, y].")
+
+        n_pts = len(pts)
+        btypes = self._resolve_boundary_types(boundary_type, n_pts)
+        arr_raw = np.asarray(pts, dtype=np.float64)
+        signed_area, centroid = _polygon_signed_area_and_centroid(arr_raw)
+        if abs(signed_area) <= 1e-18:
+            raise ValueError("Polygon vertices enclose zero area.")
+        if signed_area < 0.0:
+            pts = [pts[0]] + list(reversed(pts[1:]))
+            btypes = list(reversed(btypes))
+            signed_area = -signed_area
+            arr_raw = np.asarray(pts, dtype=np.float64)
+            _, centroid = _polygon_signed_area_and_centroid(arr_raw)
+
+        if not _is_simple_polygon(arr_raw):
+            raise ValueError("Polygon RVE vertices must form a simple non-self-intersecting polygon.")
+
+        sec_list = self._resolve_sections(num_fibers, section, sections)
+        total_area = sum(s.area for s in sec_list)
+
+        if vf is not None:
+            if not math.isfinite(float(vf)) or not (0.0 < float(vf) < 1.0):
+                raise ValueError(f"vf must lie strictly in (0, 1), got {vf!r}.")
+            rve_area = total_area / float(vf)
+            scale = math.sqrt(rve_area / signed_area)
+            pts = [centroid + scale * (p - centroid) for p in pts]
+        else:
+            rve_area = signed_area
+
+        arr_pts = np.asarray(pts, dtype=np.float64)
+        extents = arr_pts.max(axis=0) - arr_pts.min(axis=0)
+        self.rve_dims = [float(extents[0]), float(extents[1])]
+        self._build_boundaries(pts, btypes)
+        self.fibers = self._sample_initial_poses(sec_list, seed=seed)
+        self.area_fraction = total_area / rve_area if rve_area > 0.0 else 0.0
+        self.packing_result = None
+        return self.rve_dims
+
     def solve(
         self,
         *,
         min_gap: float = 0.0,
+        min_distance: Optional[float] = None,
+        wall_clearance: Optional[float] = None,
         max_iterations: int = 1200,
         n_contour_pts: int = 48,
         eta_trans: float = 0.65,
@@ -1092,6 +1555,8 @@ class ShapedFiberRVE2D:
             self.fibers,
             self.boundaries,
             min_gap=min_gap,
+            min_distance=min_distance,
+            wall_clearance=wall_clearance,
             max_iterations=max_iterations,
             seed=seed,
         )
@@ -1103,6 +1568,8 @@ class ShapedFiberRVE2D:
         self,
         *,
         min_gap: float = 0.0,
+        min_distance: Optional[float] = None,
+        wall_clearance: Optional[float] = None,
         n_pts: int = 96,
         tol: Optional[float] = None,
     ) -> ShapedVerificationReport2D:
@@ -1111,6 +1578,8 @@ class ShapedFiberRVE2D:
             self.fibers,
             self.boundaries,
             min_gap=min_gap,
+            min_distance=min_distance,
+            wall_clearance=wall_clearance,
             n_pts=n_pts,
             tol=tol,
         )
@@ -1120,21 +1589,27 @@ class ShapedFiberRVE2D:
         mesh_name: str = "ShapedFiberRVE2D",
         *,
         mesh_size_factor: Optional[float] = None,
+        mesh_controls: Optional[Any] = None,
         check_periodicity: bool = True,
         hollow_lumen_mode: str = "void",
         visualize_gui: bool = False,
         verbose: bool = False,
     ):
-        """Generate a conforming periodic 2D triangular mesh via :class:`ShapedFiberMesher2D`."""
+        """Generate a conforming periodic 2D mesh via :class:`ShapedFiberMesher2D`."""
         from fiber_matrix.meshing.shaped_mesher_2d import ShapedFiberMesher2D
 
         mesher = ShapedFiberMesher2D(mesh_name=mesh_name)
+        kwargs: dict[str, Any] = {
+            "mesh_size_factor": mesh_size_factor,
+            "check_periodicity": check_periodicity,
+            "hollow_lumen_mode": hollow_lumen_mode,
+            "visualize_gui": visualize_gui,
+            "verbose": verbose,
+        }
+        if mesh_controls is not None:
+            kwargs["mesh_controls"] = mesh_controls
         return mesher.create_mesh(
             self.fibers,
             self.boundaries,
-            mesh_size_factor=mesh_size_factor,
-            check_periodicity=check_periodicity,
-            hollow_lumen_mode=hollow_lumen_mode,
-            visualize_gui=visualize_gui,
-            verbose=verbose,
+            **kwargs,
         )

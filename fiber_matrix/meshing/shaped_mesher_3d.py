@@ -27,6 +27,7 @@ from fiber_matrix.meshing.gmsh_mesher_3d_packing import (
     Mesh3DResult,
     _BasePackingMesher3D,
 )
+from fiber_matrix.meshing.mesh_controls import MeshControls
 from fiber_matrix.models.boundary_3d import BoxDomain3D
 from fiber_matrix.models.rigid_particle_3d import RigidNURBSParticle3D
 from fiber_matrix.models.shaped_fiber_3d import SweptShapedFiber3D
@@ -179,6 +180,7 @@ class SweptShapedFiberMesher3D(_BasePackingMesher3D):
         mirror_across_symmetric: bool = False,
         prune_floating_islands: bool = True,
         verbose: bool = False,
+        mesh_controls: Optional[MeshControls] = None,
     ) -> Mesh3DResult:
         """Generate a watertight conforming 3D tetrahedral mesh for swept/twisted shaped fibers."""
         if hollow_lumen_mode not in ("void", "matrix"):
@@ -297,6 +299,7 @@ class SweptShapedFiberMesher3D(_BasePackingMesher3D):
             void_surface_group=void_surface_group,
             void_mesh_size=void_mesh_size,
             prune_floating_islands=prune_floating_islands,
+            mesh_controls=mesh_controls,
         )
 
     def _build_swept_fiber_solids(
@@ -447,19 +450,19 @@ class SweptShapedFiberMesher3D(_BasePackingMesher3D):
                     fiber_index=fib.index,
                     symmetry_arcs=inner_sym_arcs,
                 )
-                if hollow_lumen_mode == "matrix":
-                    cut_out, _ = gmsh.model.occ.cut(
-                        [outer_dt], [inner_dt], removeObject=True, removeTool=True
+                cut_out, _ = gmsh.model.occ.cut(
+                    [outer_dt],
+                    [inner_dt],
+                    removeObject=True,
+                    removeTool=(hollow_lumen_mode == "matrix"),
+                )
+                cut_3d = [dt for dt in cut_out if dt[0] == 3]
+                if not cut_3d:
+                    raise RuntimeError(
+                        f"Hollow tube boolean cut failed for swept fiber {fib.index}."
                     )
-                    cut_3d = [dt for dt in cut_out if dt[0] == 3]
-                    if not cut_3d:
-                        raise RuntimeError(
-                            f"Hollow tube boolean cut failed for swept fiber {fib.index}."
-                        )
-                    base_dt = (3, int(cut_3d[0][1]))
-                else:
-                    # Leave outer_dt as inclusion and pass inner_dt as void solid
-                    base_dt = outer_dt
+                base_dt = (3, int(cut_3d[0][1]))
+                if hollow_lumen_mode == "void":
                     inner_void_base = inner_dt
             else:
                 base_dt = outer_dt

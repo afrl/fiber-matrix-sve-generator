@@ -86,13 +86,15 @@ Set `uniform_mesh=False` to enable separate sizing controls:
 - `boundary_refinement_distance`: width of the exterior boundary refinement band.
 - `void_mesh_size`: target element size along internal void cavity walls when `voids` are subtracted.
 
+You can also pass `mesh_controls=MeshControls(...)` to any 3D mesher for quadratic (`element_order=2`), all-hexahedral (`element_type="hex"`), or proximity/curvature/grading sizing controls (see [Mesh Controls & Convergence](mesh_controls_and_convergence.md)).
+
 ## 3D Closed-NURBS Void Subtraction
 
 Closed irregular NURBS voids (`VoidShapeDescriptor`, `RigidNURBSVoid3D`) can be inserted into `DeformableCylinderRVE3D` (`rve.insert_voids(...)`), `RigidNURBSPackingRVE3D` (`rve.insert_voids(...)`), extruded `FiberRVE` (`rve.insert_voids_3d(...)`), or standalone `VoidPackingRVE3D`. Voids may overlap fibers and inclusions during placement while subtracting exclusively from the `Matrix` via unified OpenCASCADE General Fuse fragmentation (keeping `Fibers`, `Particles`, and `Interphase` volumes intact), preserve perforated 3D periodicity across periodic faces, and optionally tag cavity walls with `void_surface_group=True` (`VoidSurface`).
 
 ## Fixed Distribution Workflow
 
-For extruded 3D mesh convergence studies, use:
+For extruded 3D mesh convergence studies, use `run_mesh_convergence(rve, dimension=3, ...)` or the standalone two-step scripts:
 
 ```bash
 python examples/periodic_square_rve_3d_save_distribution.py

@@ -21,7 +21,7 @@ Supports:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -44,6 +44,13 @@ from fiber_matrix.generation.shaped_packing_2d import (
     _wrap_point_in_boundaries,
 )
 from fiber_matrix.meshing.cohesive import split_mesh_interfaces
+from fiber_matrix.meshing.mesh_controls import (
+    GMSH_2D_ELEMENT_NAMES,
+    MeshControls,
+    apply_mesh_controls_elements_2d,
+    compute_gmsh_2d_surface_metrics,
+    configure_gmsh_sizing_2d,
+)
 from fiber_matrix.models.boundary import BoundaryType, LinearBoundary
 from fiber_matrix.models.coating import CoatingSpec
 from fiber_matrix.models.cross_section import _point_in_polygon_batch
@@ -78,6 +85,12 @@ class DefectsMesh2DResult:
     num_cohesive_elements: int
     periodicity_checked: bool
     periodicity_passed: bool
+    element_order: int = 1
+    element_types: Tuple[int, ...] = (2,)
+    element_type_counts: Dict[str, int] = field(default_factory=dict)
+    min_jacobian: float = 0.0
+    max_jacobian: float = 0.0
+    periodic_max_discrepancies: Dict[str, float] = field(default_factory=dict)
 
 
 def _check_gmsh() -> None:
@@ -156,20 +169,33 @@ def _build_closed_pore_face(
     points_scaled: np.ndarray, *, sharp_polygon: bool
 ) -> int:
     """Create a closed 2D OCC plane surface from scaled pore boundary points."""
-    pt_tags = [
-        gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
-        for p in points_scaled
-    ]
     curve_tags: List[int] = []
     if sharp_polygon:
+        pt_tags = [
+            gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
+            for p in points_scaled
+        ]
         n = len(pt_tags)
         for i in range(n):
             curve_tags.append(
                 int(gmsh.model.occ.addLine(pt_tags[i], pt_tags[(i + 1) % n]))
             )
     else:
+        c_occ = np.roll(points_scaled, 1, axis=0)
+        pt_tags = [
+            gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
+            for p in c_occ
+        ]
+        n = len(pt_tags)
         curve_tags.append(
-            int(gmsh.model.occ.addBSpline(pt_tags + [pt_tags[0]], degree=3))
+            int(
+                gmsh.model.occ.addBSpline(
+                    pt_tags + [pt_tags[0]],
+                    degree=3,
+                    knots=list(np.linspace(0.0, 1.0, n + 1)),
+                    multiplicities=[1] * (n + 1),
+                )
+            )
         )
     wire_tag = int(gmsh.model.occ.addWire(curve_tags))
     return int(gmsh.model.occ.addPlaneSurface([wire_tag]))
@@ -209,6 +235,7 @@ class DefectsMesher2D:
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Mapping[Tuple[str, str], str]] = None,
         mesh_size_factor: float = 1.0,
+        mesh_controls: Optional[MeshControls] = None,
         void_boundary_group: bool = True,
         check_periodicity: bool = False,
         visualize_gui: bool = False,
@@ -270,6 +297,15 @@ class DefectsMesher2D:
         arc_list = list(debond_arcs) if debond_arcs is not None else []
         crack_list = list(matrix_microcracks) if matrix_microcracks is not None else []
         coh_ifaces = list(cohesive_interfaces) if cohesive_interfaces is not None else []
+
+        if mesh_controls is not None and not isinstance(mesh_controls, MeshControls):
+            raise ValueError(
+                f"mesh_controls must be a MeshControls instance or None, got {type(mesh_controls).__name__}."
+            )
+        if mesh_controls is not None and (arc_list or crack_list or coh_ifaces):
+            mesh_controls.validate_cohesive_compatibility(
+                has_cohesive_or_cracks=True, dim=2
+            )
 
         # Map primary fiber index -> list of DebondArc2D and validate indices
         fiber_idx_map: Dict[int, PeriodicPrimaryFiber] = {}
@@ -733,72 +769,139 @@ class DefectsMesher2D:
                     gmsh.model.setPhysicalName(1, pg, cname)
 
             # 10. Mesh sizing (respecting thin coatings + guaranteeing interior crack nodes)
-            if coating is not None and all_interphase_tags:
-                interphase_curves = sorted(
-                    {
-                        abs(int(t))
-                        for d, t in gmsh.model.getBoundary(
-                            [(2, tag) for tag in all_interphase_tags],
-                            combined=False,
-                            oriented=False,
-                            recursive=False,
-                        )
-                        if d == 1
-                    }
-                )
-                min_t = coating.min_layer_thickness
-                total_t = coating.total_thickness
-                avg_r = (
-                    float(np.mean([f.radius for f in fiber_list]))
-                    if fiber_list
-                    else min_t
-                )
-                h_coat = min(msf, min_t / float(max(coating.radial_elements, 1)))
-                if interphase_curves:
-                    f_dist = gmsh.model.mesh.field.add("Distance")
-                    gmsh.model.mesh.field.setNumbers(
-                        f_dist, "CurvesList", interphase_curves
+            if mesh_controls is not None:
+                coat_curves: Optional[List[int]] = None
+                coat_h: Optional[float] = None
+                coat_dmin = 0.0
+                coat_dmax: Optional[float] = None
+                if coating is not None and all_interphase_tags:
+                    coat_curves = sorted(
+                        {
+                            abs(int(t))
+                            for d, t in gmsh.model.getBoundary(
+                                [(2, tag) for tag in all_interphase_tags],
+                                combined=False,
+                                oriented=False,
+                                recursive=False,
+                            )
+                            if d == 1
+                        }
                     )
-                    gmsh.model.mesh.field.setNumber(f_dist, "Sampling", 100)
+                    min_t = coating.min_layer_thickness
+                    total_t = coating.total_thickness
+                    avg_r = (
+                        float(np.mean([f.radius for f in fiber_list]))
+                        if fiber_list
+                        else min_t
+                    )
+                    coat_h = min_t / float(max(coating.radial_elements, 1))
+                    coat_dmin = 0.5 * min_t
+                    coat_dmax = max(4.0 * total_t, 0.5 * avg_r)
 
-                    f_thresh = gmsh.model.mesh.field.add("Threshold")
-                    gmsh.model.mesh.field.setNumber(f_thresh, "InField", f_dist)
-                    gmsh.model.mesh.field.setNumber(f_thresh, "SizeMin", h_coat)
-                    gmsh.model.mesh.field.setNumber(f_thresh, "SizeMax", msf)
-                    gmsh.model.mesh.field.setNumber(f_thresh, "DistMin", 0.5 * min_t)
-                    gmsh.model.mesh.field.setNumber(
-                        f_thresh, "DistMax", max(4.0 * total_t, 0.5 * avg_r)
+                ext_curves = sorted(
+                    {t for tlist in boundary_line_map.values() for t in tlist}
+                )
+                eff_h = configure_gmsh_sizing_2d(
+                    mesh_controls,
+                    base_size=msf,
+                    rve_extent=rve_extent,
+                    boundaries=boundary_list,
+                    periodic_shifts=shifts,
+                    void_curves=void_wall_curves,
+                    exterior_curves=ext_curves,
+                    coating_curves=coat_curves,
+                    coating_size=coat_h,
+                    coating_dist_min=coat_dmin,
+                    coating_dist_max=coat_dmax,
+                )
+                for ctags in crack_curve_groups.values():
+                    for ctag in ctags:
+                        clen = float(gmsh.model.occ.getMass(1, ctag))
+                        if clen > 0.0:
+                            n_segs = max(3, int(math.ceil(clen / eff_h)))
+                            gmsh.model.mesh.setTransfiniteCurve(ctag, n_segs + 1)
+
+                apply_mesh_controls_elements_2d(
+                    mesh_controls,
+                    rve_extent=rve_extent,
+                    boundaries=boundary_list,
+                    boundary_line_map=boundary_line_map,
+                )
+            else:
+                if coating is not None and all_interphase_tags:
+                    interphase_curves = sorted(
+                        {
+                            abs(int(t))
+                            for d, t in gmsh.model.getBoundary(
+                                [(2, tag) for tag in all_interphase_tags],
+                                combined=False,
+                                oriented=False,
+                                recursive=False,
+                            )
+                            if d == 1
+                        }
                     )
-                    gmsh.model.mesh.field.setAsBackgroundMesh(f_thresh)
-                    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
-                    gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-                    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
-                    gmsh.option.setNumber("Mesh.MeshSizeMin", 0.25 * h_coat)
-                    gmsh.option.setNumber("Mesh.MeshSizeMax", msf)
+                    min_t = coating.min_layer_thickness
+                    total_t = coating.total_thickness
+                    avg_r = (
+                        float(np.mean([f.radius for f in fiber_list]))
+                        if fiber_list
+                        else min_t
+                    )
+                    h_coat = min(msf, min_t / float(max(coating.radial_elements, 1)))
+                    if interphase_curves:
+                        f_dist = gmsh.model.mesh.field.add("Distance")
+                        gmsh.model.mesh.field.setNumbers(
+                            f_dist, "CurvesList", interphase_curves
+                        )
+                        gmsh.model.mesh.field.setNumber(f_dist, "Sampling", 100)
+
+                        f_thresh = gmsh.model.mesh.field.add("Threshold")
+                        gmsh.model.mesh.field.setNumber(f_thresh, "InField", f_dist)
+                        gmsh.model.mesh.field.setNumber(f_thresh, "SizeMin", h_coat)
+                        gmsh.model.mesh.field.setNumber(f_thresh, "SizeMax", msf)
+                        gmsh.model.mesh.field.setNumber(f_thresh, "DistMin", 0.5 * min_t)
+                        gmsh.model.mesh.field.setNumber(
+                            f_thresh, "DistMax", max(4.0 * total_t, 0.5 * avg_r)
+                        )
+                        gmsh.model.mesh.field.setAsBackgroundMesh(f_thresh)
+                        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+                        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+                        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+                        gmsh.option.setNumber("Mesh.MeshSizeMin", 0.25 * h_coat)
+                        gmsh.option.setNumber("Mesh.MeshSizeMax", msf)
+                    else:
+                        gmsh.model.mesh.setSize(gmsh.model.getEntities(0), msf)
                 else:
                     gmsh.model.mesh.setSize(gmsh.model.getEntities(0), msf)
-            else:
-                gmsh.model.mesh.setSize(gmsh.model.getEntities(0), msf)
 
-            # Guarantee every embedded microcrack curve has >= 3 edges (>= 2 interior nodes)
-            for ctags in crack_curve_groups.values():
-                for ctag in ctags:
-                    clen = float(gmsh.model.occ.getMass(1, ctag))
-                    if clen > 0.0:
-                        n_segs = max(3, int(math.ceil(clen / msf)))
-                        gmsh.model.mesh.setTransfiniteCurve(ctag, n_segs + 1)
+                # Guarantee every embedded microcrack curve has >= 3 edges (>= 2 interior nodes)
+                for ctags in crack_curve_groups.values():
+                    for ctag in ctags:
+                        clen = float(gmsh.model.occ.getMass(1, ctag))
+                        if clen > 0.0:
+                            n_segs = max(3, int(math.ceil(clen / msf)))
+                            gmsh.model.mesh.setTransfiniteCurve(ctag, n_segs + 1)
 
-            gmsh.model.mesh.generate(2)
+                gmsh.model.mesh.generate(2)
 
             if visualize_gui:
                 gmsh.fltk.run()
 
+            parent_dir = Path(msh_path).parent
+            if str(parent_dir) not in ("", "."):
+                parent_dir.mkdir(parents=True, exist_ok=True)
+            gmsh.option.setNumber("Mesh.Binary", 0)
             gmsh.write(msh_path)
             gmsh.write(vtk_path)
 
             if check_periodicity:
                 periodicity_checked = True
-                per_tol = max(rve_extent * 1e-6, 1e-15)
+                per_tol = (
+                    max(rve_extent * 1e-5, 1e-12)
+                    if mesh_controls is not None
+                    else max(rve_extent * 1e-6, 1e-15)
+                )
                 self._check_periodicity_2d(boundary_list, boundary_line_map, per_tol)
         finally:
             if gmsh.isInitialized():
@@ -1082,23 +1185,14 @@ class DefectsMesher2D:
         try:
             gmsh.option.setNumber("General.Terminal", 0)
             gmsh.open(msh_path)
-            ntags, coords_flat, _ = gmsh.model.mesh.getNodes()
-            ntags_arr = np.asarray(ntags, dtype=np.int64)
-            coords_arr = np.asarray(coords_flat, dtype=np.float64).reshape(-1, 3)
-            order = np.argsort(ntags_arr)
-            ntags_s = ntags_arr[order]
-            coords_s = coords_arr[order]
+            ntags, _, _ = gmsh.model.mesh.getNodes()
+            num_nodes_total = int(len(ntags))
 
-            matrix_area = 0.0
-            fiber_area = 0.0
-            interphase_area = 0.0
-            min_area = math.inf
-            inverted = 0
-            num_bulk_elems = 0
             num_cohesive = 0
             num_debond_edges = 0
             num_microcrack_edges = 0
             phys_groups: List[Tuple[int, str]] = []
+            phase_surface_tags: Dict[str, List[int]] = {}
 
             for dim, tag in gmsh.model.getPhysicalGroups():
                 name = gmsh.model.getPhysicalName(dim, tag)
@@ -1109,7 +1203,7 @@ class DefectsMesher2D:
                     for ent in gmsh.model.getEntitiesForPhysicalGroup(1, tag):
                         etypes, etags_list, _ = gmsh.model.mesh.getElements(1, ent)
                         for etype, etags in zip(etypes, etags_list):
-                            if int(etype) == 1:
+                            if int(etype) in (1, 8):
                                 count_1d += len(etags)
                     if name == "Debond_Fiber":
                         num_debond_edges += count_1d
@@ -1117,67 +1211,58 @@ class DefectsMesher2D:
                         num_microcrack_edges += count_1d
                 elif dim == 2:
                     is_coh = name.startswith("Cohesive_")
-                    grp_area = 0.0
-                    for ent in gmsh.model.getEntitiesForPhysicalGroup(2, tag):
-                        etypes, etags_list, nlist = gmsh.model.mesh.getElements(2, ent)
-                        for etype, etags, nts in zip(etypes, etags_list, nlist):
-                            iet = int(etype)
-                            if len(etags) == 0:
-                                continue
-                            if is_coh:
+                    ents_2d = [
+                        int(ent) for ent in gmsh.model.getEntitiesForPhysicalGroup(2, tag)
+                    ]
+                    if is_coh:
+                        for ent in ents_2d:
+                            _, etags_list, _ = gmsh.model.mesh.getElements(2, ent)
+                            for etags in etags_list:
                                 num_cohesive += len(etags)
-                                continue
-                            if iet == 2:
-                                conn = np.searchsorted(
-                                    ntags_s,
-                                    np.asarray(nts, dtype=np.int64).reshape(-1, 3),
-                                )
-                                p0 = coords_s[conn[:, 0]]
-                                p1 = coords_s[conn[:, 1]]
-                                p2 = coords_s[conn[:, 2]]
-                                signed = 0.5 * (
-                                    (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
-                                    - (p1[:, 1] - p0[:, 1]) * (p2[:, 0] - p0[:, 0])
-                                )
-                                grp_area += float(np.sum(signed))
-                                min_area = min(min_area, float(np.min(signed)))
-                                inverted += int(np.sum(signed <= 0.0))
-                                num_bulk_elems += len(etags)
-                    if not is_coh:
-                        if name == "Matrix":
-                            matrix_area += grp_area
-                        elif name == "Fibers":
-                            fiber_area += grp_area
-                        elif name == "Interphase" or name.startswith("Interphase_"):
-                            interphase_area += grp_area
+                    else:
+                        phase_surface_tags.setdefault(str(name), []).extend(ents_2d)
 
+            metrics = compute_gmsh_2d_surface_metrics(phase_surface_tags)
+            p_areas = metrics["phase_areas"]
+            matrix_area = float(p_areas.get("Matrix", 0.0))
+            fiber_area = float(p_areas.get("Fibers", 0.0))
+            interphase_area = float(
+                sum(
+                    v
+                    for k, v in p_areas.items()
+                    if k == "Interphase" or k.startswith("Interphase_")
+                )
+            )
             solid_area = matrix_area + fiber_area + interphase_area
             void_area = max(0.0, float(rve_area) - solid_area)
             fiber_vf = fiber_area / float(rve_area) if rve_area > 0.0 else 0.0
             void_vf = void_area / float(rve_area) if rve_area > 0.0 else 0.0
-            if not math.isfinite(min_area):
-                min_area = 0.0
 
             return DefectsMesh2DResult(
                 msh_path=str(Path(msh_path)),
                 vtk_path=str(Path(vtk_path)),
-                num_nodes=int(len(ntags_s)),
-                num_elements=int(num_bulk_elems),
-                matrix_area=float(matrix_area),
-                fiber_area=float(fiber_area),
-                interphase_area=float(interphase_area),
+                num_nodes=num_nodes_total,
+                num_elements=int(metrics["num_elements"]),
+                matrix_area=matrix_area,
+                fiber_area=fiber_area,
+                interphase_area=interphase_area,
                 void_area=float(void_area),
                 rve_area=float(rve_area),
                 fiber_vf=float(fiber_vf),
                 void_vf=float(void_vf),
-                min_element_area=float(min_area),
-                inverted_element_count=int(inverted),
+                min_element_area=float(metrics["min_element_area"]),
+                inverted_element_count=int(metrics["inverted_element_count"]),
                 physical_groups=tuple(sorted(phys_groups)),
                 num_debond_edges=int(num_debond_edges),
                 num_microcrack_edges=int(num_microcrack_edges),
                 num_cohesive_elements=int(num_cohesive),
                 periodicity_checked=bool(periodicity_checked),
                 periodicity_passed=bool(periodicity_passed),
+                element_order=int(metrics["element_order"]),
+                element_types=tuple(metrics["element_types"]),
+                element_type_counts=dict(metrics["element_type_counts"]),
+                min_jacobian=float(metrics["min_jacobian"]),
+                max_jacobian=float(metrics["max_jacobian"]),
             )
         finally:
             if gmsh.isInitialized():

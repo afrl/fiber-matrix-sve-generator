@@ -11,16 +11,24 @@ Implements:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from fiber_matrix.generation.shaped_packing_2d import (
     _boundary_polygon_vertices,
+    _closest_points_to_polygon_edges,
+    _closest_points_to_segment,
+    _compute_polygon_pair_contact,
+    _compute_required_max_ring,
     _compute_rve_area,
     _extract_periodic_shifts,
+    _is_convex_ccw_polygon,
+    _resolve_min_gap_and_distance,
+    _segment_crosses_or_inside_polygon,
+    _triangulate_ccw_polygon_2d,
     _wrap_point_in_boundaries,
 )
 from fiber_matrix.models.boundary import BoundaryType, LinearBoundary
@@ -59,29 +67,24 @@ class Pore2DInsertionResult:
 def _sample_points_in_polygon(
     poly: np.ndarray, n_samples: int, rng: np.random.Generator
 ) -> np.ndarray:
-    """Uniform rejection sampling of ``n_samples`` 2D points inside ``poly``."""
-    pmin = poly.min(axis=0)
-    pmax = poly.max(axis=0)
-    out: List[np.ndarray] = []
-    collected = 0
-    batch = max(64, 4 * n_samples)
-    attempts = 0
-    while collected < n_samples and attempts < 200:
-        attempts += 1
-        cand = rng.uniform(pmin, pmax, size=(batch, 2))
-        mask = _point_in_polygon_batch(cand, poly)
-        hits = cand[mask]
-        if len(hits) > 0:
-            need = n_samples - collected
-            out.append(hits[:need])
-            collected += min(len(hits), need)
-    if not out:
-        return np.tile(np.mean(poly, axis=0), (n_samples, 1))
-    arr = np.vstack(out)
-    if arr.shape[0] < n_samples:
-        pad = np.tile(np.mean(poly, axis=0), (n_samples - arr.shape[0], 1))
-        arr = np.vstack([arr, pad])
-    return arr
+    """Exact uniform sampling of ``n_samples`` 2D points inside simple polygon ``poly``."""
+    n = int(n_samples)
+    if n <= 0:
+        return np.empty((0, 2), dtype=np.float64)
+    tris, areas = _triangulate_ccw_polygon_2d(poly)
+    total = float(np.sum(areas))
+    if total <= 1e-30 or len(tris) == 0:
+        return np.tile(np.mean(poly, axis=0), (n, 1))
+    probs = areas / total
+    choices = rng.choice(len(tris), size=n, p=probs)
+    tv = poly[tris[choices]]
+    sr1 = np.sqrt(rng.random(n))
+    r2 = rng.random(n)
+    return (
+        (1.0 - sr1)[:, np.newaxis] * tv[:, 0, :]
+        + (sr1 * (1.0 - r2))[:, np.newaxis] * tv[:, 1, :]
+        + (sr1 * r2)[:, np.newaxis] * tv[:, 2, :]
+    )
 
 
 def _closest_point_on_polygon_boundary(
@@ -264,8 +267,17 @@ def _point_to_segment_distance_2d(
 def _segment_to_segment_distance_2d(
     a1: np.ndarray, b1: np.ndarray, a2: np.ndarray, b2: np.ndarray
 ) -> float:
-    if _segments_properly_intersect(a1, b1, a2, b2, tol=1e-12):
-        return 0.0
+    r = b1 - a1
+    s = b2 - a2
+    area_sc = float(np.linalg.norm(r)) * float(np.linalg.norm(s))
+    if area_sc > 0.0:
+        denom = float(r[0] * s[1] - r[1] * s[0])
+        if abs(denom) > 1e-12 * area_sc:
+            qp = a2 - a1
+            t = float(qp[0] * s[1] - qp[1] * s[0]) / denom
+            u = float(qp[0] * r[1] - qp[1] * r[0]) / denom
+            if (-1e-12 <= t <= 1.0 + 1e-12) and (-1e-12 <= u <= 1.0 + 1e-12):
+                return 0.0
     return min(
         _point_to_segment_distance_2d(a1, a2, b2),
         _point_to_segment_distance_2d(b1, a2, b2),
@@ -397,15 +409,18 @@ def _estimate_union_pore_vf_2d(
 
 def insert_pores_2d(
     boundaries: Sequence[LinearBoundary],
-    fibers: Sequence[Fiber],
-    num_pores: int,
+    fibers: Sequence[Any] = (),
+    num_pores: int = 1,
     void_vf: float = 0.05,
     *,
     roughness: float = 0.22,
     aspect_ratio: float = 1.3,
+    shape_descriptors: Optional[Sequence[Any]] = None,
     allow_pore_overlap: bool = False,
     avoid_fibers: bool = True,
     min_spacing: float = 0.0,
+    min_distance: Optional[float] = None,
+    wall_clearance: Optional[float] = None,
     coating: Optional[CoatingSpec] = None,
     iterations_max: int = 500,
     seed: Optional[int] = None,
@@ -416,8 +431,9 @@ def insert_pores_2d(
     ----------
     boundaries : Sequence[LinearBoundary]
         Closed chain of 2D RVE boundaries.
-    fibers : Sequence[Fiber]
-        Existing 2D fibers inside the RVE.
+    fibers : Sequence[Any], optional
+        Existing 2D inclusions inside the RVE (supports circular :class:`Fiber`
+        as well as :class:`ShapedFiber2D` / :class:`IrregularParticle2D`).
     num_pores : int
         Number of irregular pores to insert (``>= 1``).
     void_vf : float, optional
@@ -425,15 +441,22 @@ def insert_pores_2d(
     roughness : float, optional
         Contour irregularity parameter in ``[0, 0.45]``. Default ``0.22``.
     aspect_ratio : float, optional
-        Approximate major/minor axis aspect ratio (``>= 1.0``). Default ``1.3``.
+        Approximate major/minor axis aspect ratio (``> 0``). Default ``1.3``.
+    shape_descriptors : Optional[Sequence[VoidShapeDescriptor2D]], optional
+        Optional per-pore 2D shape descriptors; when provided, generates contours
+        via :func:`generate_irregular_void_2d` scaled to achieve ``void_vf``.
     allow_pore_overlap : bool, optional
         If ``False`` (default), resolves pore–pore collisions across periodic
         images so pores stay disjoint.
     avoid_fibers : bool, optional
-        If ``True`` (default), resolves pore–fiber collisions across periodic
+        If ``True`` (default), resolves pore–inclusion collisions across periodic
         images so pores sit strictly inside the matrix.
     min_spacing : float, optional
         Minimum clearance gap enforced around pores. Default ``0.0``.
+    min_distance : Optional[float], optional
+        Optional override/alias for ``min_spacing`` (``>= 0.0``).
+    wall_clearance : Optional[float], optional
+        Optional explicit non-periodic wall clearance (``>= 0.0``).
     coating : Optional[CoatingSpec], optional
         Optional fiber coating specification; when provided with
         ``avoid_fibers=True``, pores clear the outer coating envelope.
@@ -456,62 +479,152 @@ def insert_pores_2d(
         raise ValueError(f"num_pores must be an integer >= 1, got {num_pores!r}.")
     n_pores = int(num_pores)
     vf_target = float(void_vf)
-    if not math.isfinite(vf_target) or not (0.0 < vf_target < 1.0):
+    if isinstance(void_vf, bool) or not math.isfinite(vf_target) or not (0.0 < vf_target < 1.0):
         raise ValueError(f"void_vf must be finite in (0, 1), got {void_vf!r}.")
-    if not math.isfinite(float(roughness)) or float(roughness) < 0.0:
-        raise ValueError(f"roughness must be finite and >= 0, got {roughness!r}.")
-    if not math.isfinite(float(aspect_ratio)) or float(aspect_ratio) < 1.0:
-        raise ValueError(f"aspect_ratio must be finite and >= 1.0, got {aspect_ratio!r}.")
-    gap = float(min_spacing)
-    if not math.isfinite(gap) or gap < 0.0:
-        raise ValueError(f"min_spacing must be finite and >= 0, got {min_spacing!r}.")
+    if shape_descriptors is None:
+        if isinstance(roughness, bool) or not math.isfinite(float(roughness)) or float(roughness) < 0.0:
+            raise ValueError(f"roughness must be finite and >= 0, got {roughness!r}.")
+        if isinstance(aspect_ratio, bool) or not math.isfinite(float(aspect_ratio)) or float(aspect_ratio) <= 0.0:
+            raise ValueError(f"aspect_ratio must be finite and > 0, got {aspect_ratio!r}.")
+    gap = _resolve_min_gap_and_distance(min_gap=min_spacing, min_distance=min_distance)
+    if wall_clearance is not None:
+        if (
+            isinstance(wall_clearance, (bool, np.bool_))
+            or not math.isfinite(float(wall_clearance))
+            or float(wall_clearance) < 0.0
+        ):
+            raise ValueError(
+                f"wall_clearance must be finite and >= 0, got {wall_clearance!r}."
+            )
     if coating is not None and not isinstance(coating, CoatingSpec):
         raise ValueError(
             f"coating must be a CoatingSpec or None, got {type(coating).__name__}."
         )
 
+    from fiber_matrix.models.irregular_2d import (
+        IrregularVoid2D,
+        ParticleShapeDescriptor2D,
+        generate_irregular_void_2d,
+    )
+
     rng = np.random.default_rng(seed)
     rve_poly = _boundary_polygon_vertices(boundaries)
+    rve_is_convex = _is_convex_ccw_polygon(rve_poly)
+    has_periodic = any(
+        b.type == BoundaryType.PERIODIC and b.pair is not None for b in boundaries
+    )
     rve_area = _compute_rve_area(boundaries)
-    shifts = _extract_periodic_shifts(boundaries, max_ring=1)
-    shift_norms = np.array([float(np.linalg.norm(s)) for s in shifts], dtype=np.float64)
+    n_poly_pts = 56
 
     extra_fiber_r = coating.max_outer_extent_increase if coating is not None else 0.0
-    fiber_centers = [
-        _wrap_point_in_boundaries(np.asarray(f.center, dtype=np.float64), boundaries)
-        for f in fibers
-    ]
-    fiber_radii = [float(f.radius) + extra_fiber_r for f in fibers]
 
-    # Allocate per-pore target areas with mild size variation summing exactly to vf_target * rve_area
+    # Partition inclusions into exact circles and shaped/irregular polygons
+    circ_centers: List[np.ndarray] = []
+    circ_radii: List[float] = []
+    # (wrapped_center, base_world_poly, bounding_r, sagitta)
+    shaped_inclusions: List[Tuple[np.ndarray, np.ndarray, float, float]] = []
+
+    for f in fibers:
+        wc = _wrap_point_in_boundaries(np.asarray(f.center, dtype=np.float64), boundaries)
+        if hasattr(f, "world_outer_polygon") and hasattr(f, "section"):
+            bshift = wc - np.asarray(f.center, dtype=np.float64)
+            f_poly = f.world_outer_polygon(n_pts=n_poly_pts, shift=bshift)
+            f_br = float(f.bounding_radius) + extra_fiber_r
+            f_sag = 0.0
+            if not f.section.is_polygonal:
+                tv = np.linspace(0.0, 1.0, n_poly_pts, endpoint=False, dtype=np.float64)
+                tm = tv + 0.5 / float(n_poly_pts)
+                pv = f.section.evaluate(tv)
+                pm_ex = f.section.evaluate(tm)
+                pm_ch = 0.5 * (pv + np.roll(pv, -1, axis=0))
+                f_sag = float(np.max(np.linalg.norm(pm_ex - pm_ch, axis=1)))
+            shaped_inclusions.append((wc, f_poly, f_br, f_sag + extra_fiber_r))
+        elif hasattr(f, "radius"):
+            circ_centers.append(wc)
+            circ_radii.append(float(f.radius) + extra_fiber_r)
+        else:
+            raise ValueError(
+                f"Unsupported inclusion type {type(f).__name__} in insert_pores_2d; "
+                "expected Fiber or ShapedFiber2D / IrregularParticle2D."
+            )
+
+    # Construct pore contours calibrated to vf_target * rve_area
     total_target_area = vf_target * rve_area
-    if n_pores == 1:
-        area_weights = np.array([1.0], dtype=np.float64)
+    desc_list: Optional[List[ParticleShapeDescriptor2D]] = None
+    if shape_descriptors is not None:
+        desc_seq = list(shape_descriptors)
+        if len(desc_seq) != n_pores:
+            raise ValueError(
+                f"shape_descriptors length ({len(desc_seq)}) must equal num_pores ({n_pores})."
+            )
+        resolved_descs: List[ParticleShapeDescriptor2D] = []
+        for idx, d in enumerate(desc_seq):
+            if not isinstance(d, ParticleShapeDescriptor2D):
+                raise ValueError(
+                    "All shape_descriptors must be VoidShapeDescriptor2D or "
+                    f"ParticleShapeDescriptor2D instances, got {type(d).__name__}."
+                )
+            if d.seed is None:
+                sub_seed = int(rng.integers(0, 2**24)) * 1024 + idx + 17
+                resolved_descs.append(replace(d, seed=sub_seed))
+            else:
+                resolved_descs.append(d)
+        desc_list = resolved_descs
+        raw_contours = [generate_irregular_void_2d(d) for d in desc_list]
+        raw_sum_area = float(sum(c.area for c in raw_contours))
+        area_scale = math.sqrt(total_target_area / max(raw_sum_area, 1e-60))
+        contours = [c.scaled(area_scale) for c in raw_contours]
     else:
-        raw_w = rng.uniform(0.75, 1.25, size=n_pores)
-        area_weights = raw_w / float(np.sum(raw_w))
-    pore_areas = total_target_area * area_weights
+        if n_pores == 1:
+            area_weights = np.array([1.0], dtype=np.float64)
+        else:
+            raw_w = rng.uniform(0.75, 1.25, size=n_pores)
+            area_weights = raw_w / float(np.sum(raw_w))
+        pore_areas = total_target_area * area_weights
+        eff_ar = float(aspect_ratio) if float(aspect_ratio) >= 1.0 else (1.0 / float(aspect_ratio))
+        contours = [
+            _generate_irregular_pore_contour(
+                target_area=float(pore_areas[i]),
+                roughness=roughness,
+                aspect_ratio=eff_ar,
+                rng=rng,
+            )
+            for i in range(n_pores)
+        ]
 
-    contours = [
-        _generate_irregular_pore_contour(
-            target_area=float(pore_areas[i]),
-            roughness=roughness,
-            aspect_ratio=aspect_ratio,
-            rng=rng,
-        )
-        for i in range(n_pores)
-    ]
+    pore_sagittas = np.zeros(n_pores, dtype=np.float64)
+    for i, sec in enumerate(contours):
+        if not sec.is_polygonal:
+            tv = np.linspace(0.0, 1.0, n_poly_pts, endpoint=False, dtype=np.float64)
+            tm = tv + 0.5 / float(n_poly_pts)
+            pv = sec.evaluate(tv)
+            pm_ex = sec.evaluate(tm)
+            pm_ch = 0.5 * (pv + np.roll(pv, -1, axis=0))
+            pore_sagittas[i] = float(np.max(np.linalg.norm(pm_ex - pm_ch, axis=1)))
 
-    # Greedy clearance-maximizing initial seeding inside RVE polygon
-    pores: List[Pore2D] = []
-    # Pre-expand periodic fiber positions for fast seeding clearance evaluation
+    avg_r = float(np.mean([c.bounding_radius for c in contours]))
+    max_all_r = max(
+        [c.bounding_radius for c in contours]
+        + circ_radii
+        + [item[2] for item in shaped_inclusions]
+    )
+    safety_pad = max(2e-4 * avg_r, 2e-3 * gap)
+    max_ring = _compute_required_max_ring(boundaries, max_all_r, gap + safety_pad)
+    shifts = _extract_periodic_shifts(boundaries, max_ring=max_ring)
+    shift_norms = np.array([float(np.linalg.norm(s)) for s in shifts], dtype=np.float64)
+
+    # Greedy clearance-maximizing initial seeding inside RVE polygon (largest pores first)
     expanded_f_centers: List[np.ndarray] = []
     expanded_f_radii: List[float] = []
-    if avoid_fibers and fiber_centers:
-        for fc, fr in zip(fiber_centers, fiber_radii):
+    if avoid_fibers:
+        for fc, fr in zip(circ_centers, circ_radii):
             for sh in shifts:
                 expanded_f_centers.append(fc + sh)
                 expanded_f_radii.append(fr)
+        for sc, _, sbr, _ in shaped_inclusions:
+            for sh in shifts:
+                expanded_f_centers.append(sc + sh)
+                expanded_f_radii.append(sbr)
     exp_f_arr = (
         np.asarray(expanded_f_centers, dtype=np.float64)
         if expanded_f_centers
@@ -523,55 +636,86 @@ def insert_pores_2d(
         b for b in boundaries if b.type in (BoundaryType.FINITE, BoundaryType.SYMMETRIC)
     ]
 
-    for i in range(n_pores):
+    pores_by_idx: List[Optional[Pore2D]] = [None] * n_pores
+    placed_pores: List[Pore2D] = []
+    seed_order = sorted(range(n_pores), key=lambda idx: -contours[idx].area)
+
+    for i in seed_order:
         br = contours[i].bounding_radius
-        cands = _sample_points_in_polygon(rve_poly, 96, rng)
+        cands = _sample_points_in_polygon(rve_poly, 128, rng)
         best_pt = cands[0]
         best_score = -math.inf
 
         for pt in cands:
             score = math.inf
             if avoid_fibers and len(exp_f_arr) > 0:
-                dists = np.linalg.norm(exp_f_arr - pt[np.newaxis, :], axis=1) - (exp_r_arr + br + gap)
+                dists = np.linalg.norm(exp_f_arr - pt[np.newaxis, :], axis=1) - (
+                    exp_r_arr + br + gap
+                )
                 score = min(score, float(np.min(dists)))
-            if not allow_pore_overlap and pores:
-                for p_prev in pores:
+            if not allow_pore_overlap and placed_pores:
+                for p_prev in placed_pores:
                     for sh in shifts:
                         d_p = float(np.linalg.norm(pt - (p_prev.center + sh))) - (
                             p_prev.bounding_radius + br + gap
                         )
                         if d_p < score:
                             score = d_p
-            for b in finite_bounds:
-                sd = float(b.get_signed_distance(pt)) - (br + gap)
-                if sd < score:
-                    score = sd
+            if finite_bounds:
+                if rve_is_convex:
+                    for b in finite_bounds:
+                        sd = float(b.get_signed_distance(pt)) - (br + 0.5 * gap)
+                        if sd < score:
+                            score = sd
+                else:
+                    for b in finite_bounds:
+                        d_b = float(b.get_distance_to_fiber(pt)) - (br + 0.5 * gap)
+                        if d_b < score:
+                            score = d_b
             if score > best_score:
                 best_score = score
                 best_pt = pt
 
-        pores.append(
-            Pore2D(
+        ang0 = float(rng.uniform(0.0, 2.0 * math.pi))
+        if desc_list is not None:
+            pore_obj: Pore2D = IrregularVoid2D(
                 index=i,
                 center=_wrap_point_in_boundaries(best_pt, boundaries),
-                angle=float(rng.uniform(0.0, 2.0 * math.pi)),
+                angle=ang0,
                 contour=contours[i],
+                descriptor=desc_list[i],
             )
-        )
+        else:
+            pore_obj = IrregularVoid2D(
+                index=i,
+                center=_wrap_point_in_boundaries(best_pt, boundaries),
+                angle=ang0,
+                contour=contours[i],
+                descriptor=None,
+            )
+        pores_by_idx[i] = pore_obj
+        placed_pores.append(pore_obj)
 
-    # Iterative contact relaxation (pore-fiber, pore-pore, and FINITE/SYMMETRIC walls)
-    n_poly_pts = 48
-    avg_r = float(np.mean([p.bounding_radius for p in pores]))
-    tol = max(1e-4 * avg_r, 1e-12)
-    eta_trans = 0.85
-    eta_rot = 0.35
-    theta_max = 0.20
+    pores: List[Pore2D] = [p for p in pores_by_idx if p is not None]
+
+    # Iterative contact relaxation (pore-inclusion, pore-pore, and FINITE/SYMMETRIC walls)
+    tol = max(1e-5 * avg_r, 1e-30)
+    eta_trans = 0.80
+    eta_rot = 0.40
+    theta_max = 0.22
 
     clean_streak = 0
     iters_done = 0
     max_f_ov = 0.0
     max_p_ov = 0.0
     max_b_viol = 0.0
+    stagnant = 0
+    prev_worst = math.inf
+
+    inertias = []
+    for p in pores:
+        i1, i2, _ = p.contour.principal_moments()
+        inertias.append(max(i1 + i2, 1e-60))
 
     for it in range(1, max(int(iterations_max), 1) + 1):
         iters_done = it
@@ -581,35 +725,36 @@ def insert_pores_2d(
 
         dx_acc = np.zeros((n_pores, 2), dtype=np.float64)
         dth_acc = np.zeros(n_pores, dtype=np.float64)
+        contact_counts = np.zeros(n_pores, dtype=np.int64)
         polys = [p.world_polygon(n_pts=n_poly_pts) for p in pores]
-        inertias = []
-        for p in pores:
-            i1, i2, _ = p.contour.principal_moments()
-            inertias.append(max(i1 + i2, 1e-18))
 
-        # 1. Pore-fiber contacts across periodic shifts
-        if avoid_fibers and fiber_centers:
+        # 1a. Pore - circular fiber contacts across periodic shifts
+        if avoid_fibers and circ_centers:
             for i in range(n_pores):
                 pi = pores[i]
                 poly_i = polys[i]
                 br_i = pi.bounding_radius
-                for fc, fr in zip(fiber_centers, fiber_radii):
-                    r_broad = br_i + fr + gap + tol
+                eff_gap_i = gap + float(pore_sagittas[i]) + safety_pad
+                for fc, fr in zip(circ_centers, circ_radii):
+                    r_broad = br_i + fr + eff_gap_i + tol
                     for sh in shifts:
                         fc_s = fc + sh
                         if float(np.linalg.norm(pi.center - fc_s)) > r_broad:
                             continue
                         hit, pen, p_c, normal = _detect_pore_circle_contact(
-                            poly_i, pi.center, fc_s, fr, gap
+                            poly_i, pi.center, fc_s, fr, eff_gap_i
                         )
-                        if hit and pen > 0.0:
+                        if hit and pen > tol:
                             if pen > max_f_ov:
                                 max_f_ov = pen
-                            step = eta_trans * (pen + 0.02 * avg_r * min(1.0, pen / max(avg_r, 1e-12)))
+                            step = eta_trans * (
+                                pen + 0.01 * avg_r * min(1.0, pen / max(avg_r, 1e-12))
+                            )
                             dx_acc[i] += step * normal
                             r_arm = p_c - pi.center
-                            tau = float(r_arm[0] * (pen * normal[1]) - r_arm[1] * (pen * normal[0]))
-                            # Scale-invariant angular step: (area * tau) / J is dimensionless
+                            tau = float(
+                                r_arm[0] * (pen * normal[1]) - r_arm[1] * (pen * normal[0])
+                            )
                             dth_acc[i] += float(
                                 np.clip(
                                     eta_rot * (pi.area * tau) / inertias[i],
@@ -617,6 +762,63 @@ def insert_pores_2d(
                                     theta_max,
                                 )
                             )
+                            contact_counts[i] += 1
+
+        # 1b. Pore - shaped/irregular inclusion contacts across periodic shifts
+        if avoid_fibers and shaped_inclusions:
+            for i in range(n_pores):
+                pi = pores[i]
+                poly_i = polys[i]
+                br_i = pi.bounding_radius
+                in_r_i = pi.contour.inscribed_radius
+                for sc, s_poly, s_br, s_sag in shaped_inclusions:
+                    eff_gap_is = gap + float(pore_sagittas[i]) + s_sag + safety_pad
+                    r_broad = br_i + s_br + eff_gap_is + tol
+                    for sh in shifts:
+                        sc_s = sc + sh
+                        c_diff = pi.center - sc_s
+                        c_dist = float(np.linalg.norm(c_diff))
+                        if c_dist > r_broad:
+                            continue
+                        s_poly_s = s_poly + sh[np.newaxis, :]
+                        violated, pair_pen, _, contacts = _compute_polygon_pair_contact(
+                            poly_i, pi.center, s_poly_s, sc_s, eff_gap_is
+                        )
+                        if not violated or pair_pen <= tol:
+                            continue
+                        if pair_pen > max_f_ov:
+                            max_f_ov = pair_pen
+                        weights = np.array([c[2] for c in contacts], dtype=np.float64)
+                        w_sum = float(np.sum(weights))
+                        if w_sum <= 1e-30:
+                            continue
+                        weights /= w_sum
+                        n_eff = np.zeros(2, dtype=np.float64)
+                        tau_i = 0.0
+                        for (pc, n_vec, _), wk in zip(contacts, weights):
+                            imp = pair_pen * n_vec
+                            n_eff += wk * imp
+                            rv = pc - pi.center
+                            tau_i += wk * float(rv[0] * imp[1] - rv[1] * imp[0])
+                        sep_dir = (
+                            c_diff / c_dist
+                            if c_dist > 1e-12
+                            else np.array([1.0, 0.0], dtype=np.float64)
+                        )
+                        if (
+                            bool(_point_in_polygon_batch(pi.center[np.newaxis, :], s_poly_s)[0])
+                            or float(np.linalg.norm(n_eff)) < 0.25 * pair_pen
+                        ):
+                            n_eff = max(pair_pen, in_r_i + eff_gap_is) * sep_dir
+                        dx_acc[i] += eta_trans * n_eff
+                        dth_acc[i] += float(
+                            np.clip(
+                                eta_rot * (pi.area * tau_i) / inertias[i],
+                                -theta_max,
+                                theta_max,
+                            )
+                        )
+                        contact_counts[i] += 1
 
         # 2. Pore-pore contacts across periodic shifts
         if not allow_pore_overlap:
@@ -627,93 +829,226 @@ def insert_pores_2d(
                 for j in range(i, n_pores):
                     pj = pores[j]
                     br_j = pj.bounding_radius
-                    r_broad = br_i + br_j + gap + tol
+                    eff_gap_ij = (
+                        gap + float(pore_sagittas[i] + pore_sagittas[j]) + safety_pad
+                    )
+                    r_broad = br_i + br_j + eff_gap_ij + tol
                     for s_idx, sh in enumerate(shifts):
                         if i == j and shift_norms[s_idx] <= 1e-12:
                             continue
+                        if i == j and (
+                            sh[0] < -1e-15 or (abs(sh[0]) <= 1e-15 and sh[1] < -1e-15)
+                        ):
+                            continue
                         cj_s = pj.center + sh
-                        if float(np.linalg.norm(pi.center - cj_s)) > r_broad:
+                        c_diff = pi.center - cj_s
+                        c_dist = float(np.linalg.norm(c_diff))
+                        if c_dist > r_broad:
                             continue
                         poly_j_s = polys[j] + sh[np.newaxis, :]
-                        hit, pen, p_c, n_j_to_i = _detect_polygon_pair_contact(
-                            poly_i, pi.center, poly_j_s, cj_s, gap
+                        violated, pair_pen, _, contacts = _compute_polygon_pair_contact(
+                            poly_i, pi.center, poly_j_s, cj_s, eff_gap_ij
                         )
-                        if hit and pen > 0.0:
-                            if pen > max_p_ov:
-                                max_p_ov = pen
-                            impulse = 0.5 * eta_trans * pen * n_j_to_i
-                            if i == j:
-                                # Self-periodic image: pure translation moves both copies
-                                # identically; apply scale-invariant rotation to clear contact.
-                                ri = p_c - pi.center
-                                ti = float(ri[0] * impulse[1] - ri[1] * impulse[0])
-                                if abs(ti) <= 1e-18 * pi.area:
-                                    dth_acc[i] += 0.25 * theta_max
-                                else:
-                                    dth_acc[i] += float(
-                                        np.clip(
-                                            eta_rot * (pi.area * ti) / inertias[i],
-                                            -theta_max,
-                                            theta_max,
-                                        )
-                                    )
+                        if not violated or pair_pen <= tol:
+                            continue
+                        if pair_pen > max_p_ov:
+                            max_p_ov = pair_pen
+                        weights = np.array([c[2] for c in contacts], dtype=np.float64)
+                        w_sum = float(np.sum(weights))
+                        if w_sum <= 1e-30:
+                            continue
+                        weights /= w_sum
+                        n_eff = np.zeros(2, dtype=np.float64)
+                        tau_i = 0.0
+                        tau_j = 0.0
+                        for (pc, n_vec, _), wk in zip(contacts, weights):
+                            imp = pair_pen * n_vec
+                            n_eff += wk * imp
+                            ri_v = pc - pi.center
+                            rj_v = pc - cj_s
+                            tau_i += wk * float(ri_v[0] * imp[1] - ri_v[1] * imp[0])
+                            tau_j += wk * float(rj_v[0] * (-imp[1]) - rj_v[1] * (-imp[0]))
+                        if i == j:
+                            dth_val = float(
+                                np.clip(
+                                    eta_rot * (pi.area * tau_i) / inertias[i],
+                                    -theta_max,
+                                    theta_max,
+                                )
+                            )
+                            if abs(dth_val) < 1e-6:
+                                dth_val = 0.15 * theta_max
+                            dth_acc[i] += dth_val
+                            contact_counts[i] += 1
+                        else:
+                            sep_dir = (
+                                c_diff / c_dist
+                                if c_dist > 1e-12
+                                else np.array([1.0, 0.0], dtype=np.float64)
+                            )
+                            in_sum = pi.contour.inscribed_radius + pj.contour.inscribed_radius
+                            if c_dist < in_sum and float(np.dot(n_eff, sep_dir)) < 0.25 * pair_pen:
+                                n_eff = max(pair_pen, (in_sum + eff_gap_ij) - c_dist) * sep_dir
+                            elif float(np.linalg.norm(n_eff)) < 0.2 * pair_pen:
+                                n_eff = pair_pen * sep_dir
+                            w_i = pj.area / (pi.area + pj.area)
+                            w_j = pi.area / (pi.area + pj.area)
+                            dx_acc[i] += eta_trans * w_i * n_eff
+                            dx_acc[j] -= eta_trans * w_j * n_eff
+                            dth_acc[i] += float(
+                                np.clip(
+                                    eta_rot * (pi.area * tau_i) / inertias[i],
+                                    -theta_max,
+                                    theta_max,
+                                )
+                            )
+                            dth_acc[j] += float(
+                                np.clip(
+                                    eta_rot * (pj.area * tau_j) / inertias[j],
+                                    -theta_max,
+                                    theta_max,
+                                )
+                            )
+                            contact_counts[i] += 1
+                            contact_counts[j] += 1
+
+        # 3. FINITE and SYMMETRIC wall enforcement (convex & non-convex RVE polygons)
+        if finite_bounds:
+            base_wgap = (
+                float(wall_clearance)
+                if wall_clearance is not None
+                else max(0.5 * gap, 0.008 * avg_r)
+            )
+            if rve_is_convex:
+                for i in range(n_pores):
+                    poly_i = polys[i]
+                    ci = pores[i].center
+                    for b in finite_bounds:
+                        b_req = (
+                            max(base_wgap, 0.5 * gap)
+                            if b.type == BoundaryType.SYMMETRIC
+                            else base_wgap
+                        ) + float(pore_sagittas[i]) + 0.5 * safety_pad
+                        inward = np.asarray(b.get_move_vector(), dtype=np.float64)
+                        p0_b = np.asarray(b.points[0], dtype=np.float64)
+                        sd_verts = (poly_i - p0_b[np.newaxis, :]) @ inward
+                        min_sd = float(np.min(sd_verts))
+                        if min_sd < b_req - tol:
+                            viol = b_req - min_sd
+                            if viol > max_b_viol:
+                                max_b_viol = viol
+                            dx_acc[i] += eta_trans * viol * inward
+                            bad = np.nonzero(sd_verts < b_req)[0]
+                            depths = b_req - sd_verts[bad]
+                            wb = depths / max(float(np.sum(depths)), 1e-30)
+                            tau_b = 0.0
+                            for idx_v, wk in zip(bad, wb):
+                                rv = poly_i[idx_v] - ci
+                                imp = viol * inward
+                                tau_b += wk * float(rv[0] * imp[1] - rv[1] * imp[0])
+                            dth_acc[i] += float(
+                                np.clip(
+                                    eta_rot * (pores[i].area * tau_b) / inertias[i],
+                                    -theta_max,
+                                    theta_max,
+                                )
+                            )
+                            contact_counts[i] += 1
+            else:
+                for i in range(n_pores):
+                    poly_i = polys[i]
+                    ci = pores[i].center
+                    req_i = base_wgap + float(pore_sagittas[i]) + 0.5 * safety_pad
+                    if not has_periodic:
+                        in_rve = _point_in_polygon_batch(poly_i, rve_poly)
+                        if not np.all(in_rve):
+                            d_out, q_out, n_out = _closest_points_to_polygon_edges(
+                                poly_i[~in_rve], rve_poly
+                            )
+                            for p_v, d_v, q_v, n_o in zip(
+                                poly_i[~in_rve], d_out, q_out, n_out
+                            ):
+                                viol = req_i + float(d_v)
+                                if viol > max_b_viol:
+                                    max_b_viol = viol
+                                vec = q_v - p_v
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else -n_o
+                                dx_acc[i] += eta_trans * viol * push_n
+                                contact_counts[i] += 1
+                    for b in finite_bounds:
+                        b_req = (
+                            max(req_i, 0.5 * gap + float(pore_sagittas[i]) + 0.5 * safety_pad)
+                            if b.type == BoundaryType.SYMMETRIC
+                            else req_i
+                        )
+                        p0_b = np.asarray(b.points[0], dtype=np.float64)
+                        p1_b = np.asarray(b.points[1], dtype=np.float64)
+                        inward = np.asarray(b.get_move_vector(), dtype=np.float64)
+                        d_seg, q_seg = _closest_points_to_segment(poly_i, p0_b, p1_b)
+                        d_ep, q_ep, _ = _closest_points_to_polygon_edges(
+                            np.vstack((p0_b, p1_b)), poly_i
+                        )
+                        crossed = _segment_crosses_or_inside_polygon(p0_b, p1_b, poly_i)
+                        min_d = min(float(np.min(d_seg)), float(np.min(d_ep)))
+                        if crossed:
+                            min_d = -max(min_d, 1e-3 * avg_r)
+                        if min_d < b_req - tol:
+                            viol = b_req - min_d
+                            if viol > max_b_viol:
+                                max_b_viol = viol
+                            if crossed:
+                                push_n = inward
+                            elif float(np.min(d_ep)) < float(np.min(d_seg)):
+                                k_ep = int(np.argmin(d_ep))
+                                ep_pt = p0_b if k_ep == 0 else p1_b
+                                vec = q_ep[k_ep] - ep_pt
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else inward
                             else:
-                                dx_acc[i] += impulse
-                                dx_acc[j] -= impulse
-                                ri = p_c - pi.center
-                                rj = p_c - cj_s
-                                ti = float(ri[0] * impulse[1] - ri[1] * impulse[0])
-                                tj = float(rj[0] * (-impulse[1]) - rj[1] * (-impulse[0]))
-                                dth_acc[i] += float(
-                                    np.clip(
-                                        eta_rot * (pi.area * ti) / inertias[i],
-                                        -theta_max,
-                                        theta_max,
-                                    )
-                                )
-                                dth_acc[j] += float(
-                                    np.clip(
-                                        eta_rot * (pj.area * tj) / inertias[j],
-                                        -theta_max,
-                                        theta_max,
-                                    )
-                                )
-
-        # 3. FINITE and SYMMETRIC wall enforcement
-        for i in range(n_pores):
-            pi = pores[i]
-            poly_i = polys[i]
-            for b in finite_bounds:
-                inward = b.get_move_vector()
-                sd_verts = np.array(
-                    [float(b.get_signed_distance(v)) for v in poly_i], dtype=np.float64
-                )
-                min_sd = float(np.min(sd_verts))
-                required = gap + 0.01 * avg_r
-                if min_sd < required:
-                    viol = required - min_sd
-                    if viol > max_b_viol:
-                        max_b_viol = viol
-                    dx_acc[i] += (viol + 1e-4 * avg_r) * inward
-
-        # Apply updates & wrap into periodic domain
-        max_step = 0.45 * avg_r
-        for i in range(n_pores):
-            step_norm = float(np.linalg.norm(dx_acc[i]))
-            if step_norm > max_step:
-                dx_acc[i] *= max_step / step_norm
-            if step_norm > 0.0:
-                pores[i].translate(dx_acc[i])
-            if abs(dth_acc[i]) > 0.0:
-                pores[i].rotate(float(np.clip(dth_acc[i], -theta_max, theta_max)))
-            pores[i].center = _wrap_point_in_boundaries(pores[i].center, boundaries)
+                                k_v = int(np.argmin(d_seg))
+                                vec = poly_i[k_v] - q_seg[k_v]
+                                vlen = float(np.linalg.norm(vec))
+                                push_n = vec / vlen if vlen > 1e-14 else inward
+                            dx_acc[i] += eta_trans * viol * push_n
+                            contact_counts[i] += 1
 
         if max_f_ov <= tol and max_p_ov <= tol and max_b_viol <= tol:
             clean_streak += 1
             if clean_streak >= 2:
                 break
+            continue
+
+        clean_streak = 0
+        curr_worst = max(max_f_ov, max_p_ov, max_b_viol)
+        if curr_worst > 0.995 * prev_worst:
+            stagnant += 1
         else:
-            clean_streak = 0
+            stagnant = 0
+        prev_worst = curr_worst
+        do_kick = stagnant >= 30
+        if do_kick:
+            stagnant = 0
+
+        # Apply normalized updates & wrap into periodic domain
+        max_step = 0.42 * avg_r
+        for i in range(n_pores):
+            cnt = int(contact_counts[i])
+            if cnt > 0:
+                scale_c = 1.0 / math.sqrt(float(cnt))
+                step_x = scale_c * dx_acc[i]
+                step_norm = float(np.linalg.norm(step_x))
+                if step_norm > max_step:
+                    step_x = step_x * (max_step / step_norm)
+                step_th = float(
+                    np.clip(scale_c * dth_acc[i], -theta_max, theta_max)
+                )
+                if do_kick:
+                    step_x = step_x + rng.normal(0.0, 0.08 * pores[i].bounding_radius, size=2)
+                    step_th += float(rng.uniform(-0.25, 0.25))
+                pores[i].translate(step_x)
+                pores[i].rotate(step_th)
+                pores[i].center = _wrap_point_in_boundaries(pores[i].center, boundaries)
 
     converged = bool(max_f_ov <= tol and max_p_ov <= tol and max_b_viol <= tol)
     total_pore_area = float(sum(p.area for p in pores))

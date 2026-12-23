@@ -15,6 +15,7 @@ from .models.fiber import Fiber, PeriodicPrimaryFiber
 from .generation.placement import FiberPlacementSolver
 from .meshing.gmsh_mesher import GmshMesher
 from .meshing.gmsh_mesher_3d import GmshMesher3D
+from .meshing.mesh_controls import MeshControls
 from .visualization import plotting
 
 try:
@@ -552,19 +553,22 @@ class FiberRVE:
 
     def solve_fiber_locations(
         self,
-        min_spacing_ratio: float,
+        min_spacing_ratio: float = 0.0,
         visualization_path: Optional[str] = None,
         show_final: bool = False,
         iterations_max: int = 1000,
         *,
         coating: Optional[CoatingSpec] = None,
+        min_distance: Optional[float] = None,
+        wall_clearance: Optional[float] = None,
     ):
         """Executes the solver to resolve fiber overlaps and enforce spacing.
 
         Parameters
         ----------
-        min_spacing_ratio : float
+        min_spacing_ratio : float, optional
             Minimum separation between fibers as a ratio of the average diameter.
+            Default ``0.0``.
         visualization_path : Optional[str], optional
             If provided, saves an animation of the solution process to the given path. Default None.
         show_final : bool, optional
@@ -578,6 +582,11 @@ class FiberRVE:
             envelope ``r_core + coating.max_outer_extent_increase`` (supporting
             eccentrically offset layers). When ``allow_coating_merge=True``,
             packs fiber cores only so coating shells may coalesce during meshing.
+        min_distance : Optional[float], optional
+            Optional absolute minimum surface-to-surface clearance distance (``>= 0``).
+        wall_clearance : Optional[float], optional
+            Optional explicit minimum surface-to-wall clearance distance (``>= 0``)
+            for ``FINITE`` and non-midline ``SYMMETRIC`` boundaries.
         """
         if coating is not None and not isinstance(coating, CoatingSpec):
             raise ValueError(
@@ -661,6 +670,8 @@ class FiberRVE:
                 eff_spacing_ratio,
                 iteration_callback=callback,
                 iterations_max=iterations_max,
+                min_distance=min_distance,
+                wall_clearance=wall_clearance,
             )
         finally:
             if saved_core_radii is not None:
@@ -671,8 +682,13 @@ class FiberRVE:
                     max((f.radius for f in self.fibers), default=0.0)
                     + eff_coating.max_outer_extent_increase
                 )
+                extra_m = 0.0 if min_distance is None else max(0.0, float(min_distance))
                 for f in self.fibers:
-                    f.calc_ghost_fibers(self.boundaries, max_fiber_radius=max_r_ext)
+                    f.calc_ghost_fibers(
+                        self.boundaries,
+                        max_fiber_radius=max_r_ext,
+                        extra_margin=extra_m,
+                    )
             # Save GIF if we have frames
             if captured_frames:
                 try:
@@ -877,6 +893,7 @@ class FiberRVE:
         debond_arcs: Optional[Sequence[DebondArc2D]] = None,
         matrix_microcracks: Optional[Sequence[MatrixMicrocrack2D]] = None,
         void_boundary_group: bool = True,
+        mesh_controls: Optional[MeshControls] = None,
     ):
         """Generates a mesh for the current RVE configuration using GMSH.
 
@@ -929,13 +946,14 @@ class FiberRVE:
                 cohesive_interfaces=cohesive_interfaces,
                 cohesive_group_names=cohesive_group_names,
                 mesh_size_factor=mesh_size_factor,
+                mesh_controls=mesh_controls,
                 void_boundary_group=void_boundary_group,
                 check_periodicity=check_periodicity,
                 visualize_gui=visualize_gui,
             )
 
         mesher = GmshMesher(mesh_name)
-        mesher.create_mesh(
+        return mesher.create_mesh(
             self.fibers,
             self.boundaries,
             mesh_size_factor,
@@ -946,6 +964,7 @@ class FiberRVE:
             cohesive_group_names=dict(cohesive_group_names)
             if cohesive_group_names is not None
             else None,
+            mesh_controls=mesh_controls,
         )
 
     def insert_voids_3d(
@@ -1014,6 +1033,7 @@ class FiberRVE:
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Mapping[Tuple[str, str], str]] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ):
         """Generates a 3D volume mesh for the current RVE configuration using GMSH.
 
@@ -1101,4 +1121,5 @@ class FiberRVE:
             cohesive_group_names=dict(cohesive_group_names)
             if cohesive_group_names is not None
             else None,
+            mesh_controls=mesh_controls,
         )

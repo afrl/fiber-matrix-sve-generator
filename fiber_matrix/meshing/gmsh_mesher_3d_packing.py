@@ -35,6 +35,15 @@ except (ImportError, OSError) as exc:  # pragma: no cover - environment dependen
     gmsh = None
     _gmsh_import_error = exc
 
+from fiber_matrix.meshing.mesh_controls import (
+    GMSH_3D_ELEMENT_NAMES,
+    MeshControls,
+    _ELEMENT_3D_FACES,
+    apply_high_order_and_periodic_sync_3d,
+    compute_gmsh_3d_volume_metrics,
+    configure_gmsh_sizing_3d,
+    untangle_3d_subdivided_hex_mesh,
+)
 from fiber_matrix.models.boundary import BoundaryType
 from fiber_matrix.models.boundary_3d import BoxDomain3D
 from fiber_matrix.models.coating import CoatingSpec, offset_closed_nurbs_shape
@@ -90,6 +99,11 @@ class Mesh3DQualityReport:
     phase_volumes: Dict[str, float] = field(default_factory=dict)
     cohesive_element_count: int = 0
     cohesive_groups: Tuple[str, ...] = ()
+    element_order: int = 1
+    element_types: Tuple[int, ...] = (4,)
+    element_type_counts: Dict[str, int] = field(default_factory=dict)
+    min_jacobian: float = 0.0
+    max_jacobian: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -119,6 +133,15 @@ class Mesh3DResult:
     phase_volumes: Dict[str, float] = field(default_factory=dict)
     cohesive_element_count: int = 0
     cohesive_groups: Tuple[str, ...] = ()
+    element_order: int = 1
+    element_types: Tuple[int, ...] = (4,)
+    element_type_counts: Dict[str, int] = field(default_factory=dict)
+    min_element_volume: float = 0.0
+    max_element_volume: float = 0.0
+    min_jacobian: float = 0.0
+    max_jacobian: float = 0.0
+    inverted_element_count: int = 0
+    periodicity_passed: bool = True
 
 
 def _check_gmsh() -> None:
@@ -634,6 +657,7 @@ class _BasePackingMesher3D:
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ) -> Mesh3DResult:
         _check_gmsh()
         _validate_domain(domain)
@@ -641,6 +665,21 @@ class _BasePackingMesher3D:
         if coating is not None and not isinstance(coating, CoatingSpec):
             raise ValueError(
                 f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
+            )
+        if mesh_controls is not None and not isinstance(mesh_controls, MeshControls):
+            raise ValueError(
+                f"mesh_controls must be a MeshControls instance or None, got {type(mesh_controls).__name__}."
+            )
+        resolved_et3 = "tet"
+        if mesh_controls is not None:
+            resolved_et3 = mesh_controls.resolved_element_type_3d(
+                extruded=False, has_3d_voids=bool(build_void_solids is not None)
+            )
+            mesh_controls.validate_cohesive_compatibility(
+                has_cohesive_or_cracks=bool(cohesive_interfaces),
+                dim=3,
+                extruded_3d=False,
+                has_3d_voids=bool(build_void_solids is not None),
             )
 
         msf = _validate_positive_finite(mesh_size_factor, "mesh_size_factor")
@@ -896,28 +935,70 @@ class _BasePackingMesher3D:
                 coat_tot_t_scaled = coating.total_thickness * scale_factor
                 coat_ms_scaled = coat_min_t_scaled / float(max(coating.radial_elements, 1))
 
-            self._configure_mesh_sizing(
-                extent=norm_extent,
-                avg_inclusion_radius=_s(eff_feature_radius),
-                has_inclusions=bool(inclusion_vol_tags or all_interphase_vol_set or void_surfaces),
-                uniform_mesh=uniform_mesh,
-                mesh_size_factor=_s(msf),
-                inclusion_mesh_size=_s(inc_ms),
-                void_mesh_size=_s(void_ms),
-                matrix_mesh_size=_s(mat_ms),
-                boundary_mesh_size=_s(bnd_ms),
-                interface_refinement_distance=_s(iface_dist),
-                boundary_refinement_distance=_s(bnd_dist),
-                interface_surfaces=interface_surfaces,
-                void_surfaces=void_surfaces,
-                exterior_surfaces=exterior_surfaces,
-                coating_surfaces=coating_surfaces if coating_surfaces else None,
-                coating_mesh_size=coat_ms_scaled,
-                coating_min_thickness=coat_min_t_scaled,
-                coating_total_thickness=coat_tot_t_scaled,
+            has_inc_any = bool(
+                inclusion_vol_tags or all_interphase_vol_set or void_surfaces
+            )
+            scaled_controls: Optional[MeshControls] = (
+                mesh_controls.scaled(scale_factor)
+                if mesh_controls is not None
+                else None
             )
 
-            # 8. Generate 3D tetrahedral mesh with bidirectional periodic 1D/2D sync
+            if scaled_controls is not None:
+                sc_feat_r = _s(eff_feature_radius)
+                if has_inc_any and sc_feat_r is not None and sc_feat_r > 0.0:
+                    auto_norm_h = float(
+                        np.clip(0.4 * sc_feat_r, norm_extent / 40.0, norm_extent / 6.0)
+                    )
+                else:
+                    auto_norm_h = norm_extent / 8.0
+                base_norm_h = _s(msf) if msf is not None else auto_norm_h
+                coat_dmin_s = 0.5 * coat_min_t_scaled if coat_min_t_scaled is not None else 0.0
+                coat_dmax_s = (
+                    max(4.0 * coat_tot_t_scaled, 0.5 * (sc_feat_r or coat_tot_t_scaled))
+                    if coat_tot_t_scaled is not None
+                    else None
+                )
+                configure_gmsh_sizing_3d(
+                    scaled_controls,
+                    base_size=base_norm_h,
+                    extent=norm_extent,
+                    domain=norm_domain,
+                    interface_surfaces=interface_surfaces,
+                    void_surfaces=void_surfaces,
+                    exterior_surfaces=exterior_surfaces,
+                    coating_surfaces=coating_surfaces if coating_surfaces else None,
+                    coating_size=coat_ms_scaled,
+                    coating_dist_min=coat_dmin_s,
+                    coating_dist_max=coat_dmax_s,
+                    will_subdivide=(resolved_et3 == "hex"),
+                )
+            else:
+                self._configure_mesh_sizing(
+                    extent=norm_extent,
+                    avg_inclusion_radius=_s(eff_feature_radius),
+                    has_inclusions=has_inc_any,
+                    uniform_mesh=uniform_mesh,
+                    mesh_size_factor=_s(msf),
+                    inclusion_mesh_size=_s(inc_ms),
+                    void_mesh_size=_s(void_ms),
+                    matrix_mesh_size=_s(mat_ms),
+                    boundary_mesh_size=_s(bnd_ms),
+                    interface_refinement_distance=_s(iface_dist),
+                    boundary_refinement_distance=_s(bnd_dist),
+                    interface_surfaces=interface_surfaces,
+                    void_surfaces=void_surfaces,
+                    exterior_surfaces=exterior_surfaces,
+                    coating_surfaces=coating_surfaces if coating_surfaces else None,
+                    coating_mesh_size=coat_ms_scaled,
+                    coating_min_thickness=coat_min_t_scaled,
+                    coating_total_thickness=coat_tot_t_scaled,
+                )
+
+            # 8. Generate 3D tetrahedral mesh first (NEVER set SubdivisionAlgorithm=2 before generate(3)!)
+            gmsh.option.setNumber("Mesh.ElementOrder", 1)
+            gmsh.option.setNumber("Mesh.RecombineAll", 0)
+            gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
             gmsh.option.setNumber("Mesh.Algorithm3D", 1)
             gmsh.option.setNumber("Mesh.Optimize", 1)
             self._generate_3d_mesh_with_periodic_sync(periodic_pairs_norm)
@@ -925,6 +1006,34 @@ class _BasePackingMesher3D:
             # Compensate for any 1e-7 OCC 1D curve-projection stop on periodic curves
             if periodic_pairs_norm:
                 self._snap_periodic_slave_nodes(periodic_pairs_norm, norm_extent)
+
+            per_surf_tuples = [
+                (max_tags, min_tags, shift_norm)
+                for _, max_tags, min_tags, shift_norm in periodic_pairs_norm
+            ]
+            used_subdiv_3d = False
+            pre_coords_3d: Optional[np.ndarray] = None
+            if scaled_controls is not None and resolved_et3 == "hex":
+                pre_coords_3d = (
+                    np.asarray(gmsh.model.mesh.getNodes()[1], dtype=np.float64)
+                    .reshape(-1, 3)
+                    .copy()
+                )
+                gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 2)
+                try:
+                    gmsh.model.mesh.refine()
+                    used_subdiv_3d = True
+                finally:
+                    gmsh.option.setNumber("Mesh.SubdivisionAlgorithm", 0)
+
+            if scaled_controls is not None:
+                apply_high_order_and_periodic_sync_3d(
+                    scaled_controls,
+                    extent=norm_extent,
+                    periodic_surface_pairs=per_surf_tuples,
+                    used_subdivision=used_subdiv_3d,
+                    pre_refine_coords=pre_coords_3d,
+                )
 
             # 9. Restore exact physical coordinates: p_phys = inv_scale * p_norm + origin
             inv_scale = 1.0 / scale_factor
@@ -1012,6 +1121,20 @@ class _BasePackingMesher3D:
                 interphase_layer_volumes=tuple(stats["interphase_layer_volumes"]),
                 num_interphase_elements=int(stats["num_interphase_elements"]),
                 phase_volumes=dict(stats["phase_volumes"]),
+                element_order=int(stats["element_order"]),
+                element_types=tuple(stats["element_types"]),
+                element_type_counts=dict(stats["element_type_counts"]),
+                min_element_volume=float(stats["min_element_volume"]),
+                max_element_volume=float(stats["max_element_volume"]),
+                min_jacobian=float(stats["min_jacobian"]),
+                max_jacobian=float(stats["max_jacobian"]),
+                inverted_element_count=int(stats["inverted_element_count"]),
+                periodicity_passed=bool(
+                    all(
+                        v <= max(extent * 1e-5, 1e-12)
+                        for v in periodic_max_discrepancies.values()
+                    )
+                ),
             )
         finally:
             if gmsh.isInitialized():
@@ -2210,13 +2333,21 @@ class _BasePackingMesher3D:
         interphase_vol_groups: Optional[Dict[str, List[int]]] = None,
         inclusion_group_name: str = "Inclusion",
     ) -> Dict[str, object]:
-        """Extract node count, tet count, and exact tetrahedral volumes from Gmsh."""
+        """Extract node count, element count, Jacobians, and exact 3D volumes from Gmsh."""
         node_tags, coords_flat, _ = gmsh.model.mesh.getNodes()
         num_nodes = int(len(node_tags))
         if num_nodes == 0:
             return {
                 "num_nodes": 0,
                 "num_elements": 0,
+                "element_order": 1,
+                "element_types": (),
+                "element_type_counts": {},
+                "min_element_volume": 0.0,
+                "max_element_volume": 0.0,
+                "min_jacobian": 0.0,
+                "max_jacobian": 0.0,
+                "inverted_element_count": 0,
                 "matrix_volume": 0.0,
                 "inclusion_volume": 0.0,
                 "interphase_volume": 0.0,
@@ -2225,6 +2356,62 @@ class _BasePackingMesher3D:
                 "phase_volumes": {},
                 "total_volume": 0.0,
                 "mesh_volume_fraction": 0.0,
+            }
+
+        all_etypes_3d = {int(t) for t in gmsh.model.mesh.getElementTypes(3)}
+        if all_etypes_3d and not all_etypes_3d.issubset({4}):
+            phase_vol_map: Dict[str, Sequence[int]] = {
+                "Matrix": matrix_vol_tags,
+                inclusion_group_name: inclusion_vol_tags,
+            }
+            if interphase_vol_groups:
+                for gname, vtags in interphase_vol_groups.items():
+                    phase_vol_map[gname] = vtags
+
+            m3 = compute_gmsh_3d_volume_metrics(phase_vol_map)
+            p_vols = m3["phase_volumes"]
+            p_cnts = m3["phase_elem_counts"]
+            matrix_volume = float(p_vols.get("Matrix", 0.0))
+            inclusion_volume = float(p_vols.get(inclusion_group_name, 0.0))
+            phase_volumes: Dict[str, float] = {}
+            if p_cnts.get("Matrix", 0) > 0 or matrix_volume > 0.0:
+                phase_volumes["Matrix"] = matrix_volume
+            if p_cnts.get(inclusion_group_name, 0) > 0 or inclusion_volume > 0.0:
+                phase_volumes[inclusion_group_name] = inclusion_volume
+
+            interphase_volume = 0.0
+            num_interphase_elements = 0
+            interphase_layer_vols: List[Tuple[str, float]] = []
+            if interphase_vol_groups:
+                for gname in interphase_vol_groups:
+                    iv = float(p_vols.get(gname, 0.0))
+                    ic = int(p_cnts.get(gname, 0))
+                    interphase_volume += iv
+                    num_interphase_elements += ic
+                    interphase_layer_vols.append((gname, iv))
+                    phase_volumes[gname] = iv
+
+            total_volume = matrix_volume + inclusion_volume + interphase_volume
+            vf = inclusion_volume / total_volume if total_volume > 0.0 else 0.0
+            return {
+                "num_nodes": int(m3["num_nodes"]),
+                "num_elements": int(m3["num_elements"]),
+                "element_order": int(m3["element_order"]),
+                "element_types": tuple(m3["element_types"]),
+                "element_type_counts": dict(m3["element_type_counts"]),
+                "min_element_volume": float(m3["min_element_volume"]),
+                "max_element_volume": float(m3["max_element_volume"]),
+                "min_jacobian": float(m3["min_jacobian"]),
+                "max_jacobian": float(m3["max_jacobian"]),
+                "inverted_element_count": int(m3["inverted_element_count"]),
+                "matrix_volume": matrix_volume,
+                "inclusion_volume": inclusion_volume,
+                "interphase_volume": interphase_volume,
+                "interphase_layer_volumes": tuple(interphase_layer_vols),
+                "num_interphase_elements": num_interphase_elements,
+                "phase_volumes": phase_volumes,
+                "total_volume": total_volume,
+                "mesh_volume_fraction": vf,
             }
 
         ntags_arr = np.asarray(node_tags, dtype=np.int64)
@@ -2250,11 +2437,12 @@ class _BasePackingMesher3D:
 
         mat_vols = _signed_tet_volumes(coords_sorted, mat_tets)
         inc_vols = _signed_tet_volumes(coords_sorted, inc_tets)
+        all_vol_chunks = [v for v in (mat_vols, inc_vols) if v.size > 0]
 
         matrix_volume = float(np.sum(mat_vols))
         inclusion_volume = float(np.sum(inc_vols))
 
-        phase_volumes: Dict[str, float] = {}
+        phase_volumes = {}
         if len(mat_tets) > 0 or matrix_volume > 0.0:
             phase_volumes["Matrix"] = matrix_volume
         if len(inc_tets) > 0 or inclusion_volume > 0.0:
@@ -2262,22 +2450,44 @@ class _BasePackingMesher3D:
 
         interphase_volume = 0.0
         num_interphase_elements = 0
-        interphase_layer_vols: List[Tuple[str, float]] = []
+        interphase_layer_vols = []
         if interphase_vol_groups:
             for gname, vtags in interphase_vol_groups.items():
                 it_tets = _extract_tets(vtags)
-                it_vol = float(np.sum(_signed_tet_volumes(coords_sorted, it_tets)))
+                it_vols = _signed_tet_volumes(coords_sorted, it_tets)
+                if it_vols.size > 0:
+                    all_vol_chunks.append(it_vols)
+                it_vol = float(np.sum(it_vols))
                 interphase_volume += it_vol
                 num_interphase_elements += int(len(it_tets))
                 interphase_layer_vols.append((gname, it_vol))
                 phase_volumes[gname] = it_vol
+
+        total_elems = int(len(mat_tets) + len(inc_tets) + num_interphase_elements)
+        if all_vol_chunks:
+            all_v = np.concatenate(all_vol_chunks)
+            min_ev = float(np.min(all_v))
+            max_ev = float(np.max(all_v))
+            inv_cnt = int(np.sum(all_v <= 0.0))
+        else:
+            min_ev = 0.0
+            max_ev = 0.0
+            inv_cnt = 0
 
         total_volume = matrix_volume + inclusion_volume + interphase_volume
         vf = inclusion_volume / total_volume if total_volume > 0.0 else 0.0
 
         return {
             "num_nodes": num_nodes,
-            "num_elements": int(len(mat_tets) + len(inc_tets) + num_interphase_elements),
+            "num_elements": total_elems,
+            "element_order": 1,
+            "element_types": (4,) if total_elems > 0 else (),
+            "element_type_counts": {"tet4": total_elems} if total_elems > 0 else {},
+            "min_element_volume": min_ev,
+            "max_element_volume": max_ev,
+            "min_jacobian": 6.0 * min_ev,
+            "max_jacobian": 6.0 * max_ev,
+            "inverted_element_count": inv_cnt,
             "matrix_volume": matrix_volume,
             "inclusion_volume": inclusion_volume,
             "interphase_volume": interphase_volume,
@@ -2485,6 +2695,7 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ) -> Mesh3DResult:
         """Generate a conforming 3D tetrahedral mesh for a deformable cylinder packing."""
         if centerline_samples is not None:
@@ -2608,6 +2819,7 @@ class DeformableCylinderMesher3D(_BasePackingMesher3D):
             coating=coating,
             cohesive_interfaces=cohesive_interfaces,
             cohesive_group_names=cohesive_group_names,
+            mesh_controls=mesh_controls,
         )
 
     def _build_cylinder_solids(
@@ -2848,6 +3060,7 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
+        mesh_controls: Optional[MeshControls] = None,
     ) -> Mesh3DResult:
         """Generate a conforming 3D tetrahedral mesh for a rigid NURBS particle packing."""
         if coating is not None and not isinstance(coating, CoatingSpec):
@@ -2961,6 +3174,7 @@ class RigidNURBSMesher3D(_BasePackingMesher3D):
             coating=coating,
             cohesive_interfaces=cohesive_interfaces,
             cohesive_group_names=cohesive_group_names,
+            mesh_controls=mesh_controls,
         )
 
     def _build_single_nurbs_solid(
@@ -3013,6 +3227,7 @@ class VoidMesher3D(_BasePackingMesher3D):
         mirror_across_symmetric: bool = False,
         prune_floating_islands: bool = True,
         verbose: bool = False,
+        mesh_controls: Optional[MeshControls] = None,
     ) -> Mesh3DResult:
         """Generate a conforming porous 3D tetrahedral mesh with voids subtracted from Matrix."""
         void_list = list(voids)
@@ -3073,6 +3288,7 @@ class VoidMesher3D(_BasePackingMesher3D):
             void_surface_group=void_surface_group,
             void_mesh_size=void_mesh_size,
             prune_floating_islands=prune_floating_islands,
+            mesh_controls=mesh_controls,
         )
 
 
@@ -3277,6 +3493,15 @@ def verify_3d_volume_mesh(
         unassigned_3d_elements = 0
         cohesive_element_count = 0
 
+        phase_vol_entities: Dict[str, List[int]] = {}
+        phase_tet_chunks: Dict[str, List[np.ndarray]] = {}
+        phase_general_faces: Dict[
+            str, List[Tuple[Tuple[int, ...], Tuple[int, ...]]]
+        ] = {}
+        seen_bulk_etypes: Set[int] = set()
+        unassigned_3d_elements = 0
+        cohesive_element_count = 0
+
         for _, vtag in gmsh.model.getEntities(3):
             ivtag = int(vtag)
             elem_types, elem_tags_list, elem_nodes_list = gmsh.model.mesh.getElements(
@@ -3288,22 +3513,52 @@ def verify_3d_volume_mesh(
                 continue
 
             assigned_groups = entity_to_bulk_groups.get(ivtag, [])
+            if len(assigned_groups) != 1:
+                for etags in elem_tags_list:
+                    unassigned_3d_elements += int(len(etags))
+                continue
+
+            gname = assigned_groups[0]
+            has_valid_3d_on_ent = False
             for etype, etags, enodes in zip(
                 elem_types, elem_tags_list, elem_nodes_list
             ):
                 count = int(len(etags))
                 if count == 0:
                     continue
-                if len(assigned_groups) != 1:
-                    # Unassigned or ambiguously assigned to >1 bulk physical group
+                iet = int(etype)
+                if iet not in _ELEMENT_3D_FACES:
                     unassigned_3d_elements += count
                     continue
-                if int(etype) != 4:
-                    unassigned_3d_elements += count
-                    continue
-                raw = np.asarray(enodes, dtype=np.int64).reshape(-1, 4)
-                mapped = np.searchsorted(ntags_sorted, raw)
-                phase_tet_chunks.setdefault(assigned_groups[0], []).append(mapped)
+                has_valid_3d_on_ent = True
+                seen_bulk_etypes.add(iet)
+                n_per_el = len(enodes) // count
+                mapped = np.searchsorted(
+                    ntags_sorted,
+                    np.asarray(enodes, dtype=np.int64).reshape(count, n_per_el),
+                )
+                if iet == 4:
+                    phase_tet_chunks.setdefault(gname, []).append(mapped)
+                face_defs = _ELEMENT_3D_FACES[iet]
+                g_faces = phase_general_faces.setdefault(gname, [])
+                for all_loc, prim_loc in face_defs:
+                    all_cols = np.sort(mapped[:, list(all_loc)], axis=1)
+                    prim_cols = mapped[:, list(prim_loc)]
+                    for row_a, row_p in zip(all_cols, prim_cols):
+                        g_faces.append(
+                            (
+                                tuple(int(x) for x in row_a),
+                                tuple(int(x) for x in row_p),
+                            )
+                        )
+
+            if has_valid_3d_on_ent:
+                phase_vol_entities.setdefault(gname, []).append(ivtag)
+
+        is_pure_tet4 = seen_bulk_etypes.issubset({4})
+        gmsh_metrics_3d: Optional[Dict[str, Any]] = None
+        if not is_pure_tet4:
+            gmsh_metrics_3d = compute_gmsh_3d_volume_metrics(phase_vol_entities)
 
         phase_tets: Dict[str, np.ndarray] = {
             gname: np.vstack(chunks)
@@ -3314,29 +3569,64 @@ def verify_3d_volume_mesh(
         if gmsh.isInitialized():
             gmsh.finalize()
 
-    phase_volumes: Dict[str, float] = {}
-    phase_elem_counts: Dict[str, int] = {}
-    vol_chunks: List[np.ndarray] = []
+    if is_pure_tet4:
+        phase_volumes: Dict[str, float] = {}
+        phase_elem_counts: Dict[str, int] = {}
+        vol_chunks: List[np.ndarray] = []
 
-    for gname in sorted(phase_tets.keys()):
-        tets_g = phase_tets[gname]
-        vols_g = _signed_tet_volumes(coords_sorted, tets_g)
-        phase_volumes[gname] = float(np.sum(vols_g))
-        phase_elem_counts[gname] = int(len(tets_g))
-        if len(vols_g) > 0:
-            vol_chunks.append(vols_g)
+        for gname in sorted(phase_tets.keys()):
+            tets_g = phase_tets[gname]
+            vols_g = _signed_tet_volumes(coords_sorted, tets_g)
+            phase_volumes[gname] = float(np.sum(vols_g))
+            phase_elem_counts[gname] = int(len(tets_g))
+            if len(vols_g) > 0:
+                vol_chunks.append(vols_g)
 
-    all_vols = np.concatenate(vol_chunks) if vol_chunks else np.empty((0,), dtype=np.float64)
-    num_elements = int(sum(phase_elem_counts.values()))
+        all_vols = (
+            np.concatenate(vol_chunks)
+            if vol_chunks
+            else np.empty((0,), dtype=np.float64)
+        )
+        num_elements = int(sum(phase_elem_counts.values()))
 
-    if num_elements > 0:
-        min_vol = float(np.min(all_vols))
-        max_vol = float(np.max(all_vols))
-        inverted_count = int(np.sum(all_vols <= 0.0))
+        if num_elements > 0:
+            min_vol = float(np.min(all_vols))
+            max_vol = float(np.max(all_vols))
+            inverted_count = int(np.sum(all_vols <= 0.0))
+        else:
+            min_vol = 0.0
+            max_vol = 0.0
+            inverted_count = 0
+        elem_order_out = 1
+        elem_types_out: Tuple[int, ...] = (4,) if num_elements > 0 else ()
+        elem_type_counts_out: Dict[str, int] = (
+            {"tet4": num_elements} if num_elements > 0 else {}
+        )
+        min_jac_out = 6.0 * min_vol
+        max_jac_out = 6.0 * max_vol
+        active_phase_names = sorted(phase_tets.keys())
     else:
-        min_vol = 0.0
-        max_vol = 0.0
-        inverted_count = 0
+        assert gmsh_metrics_3d is not None
+        phase_volumes = {
+            k: float(v)
+            for k, v in gmsh_metrics_3d["phase_volumes"].items()
+            if gmsh_metrics_3d["phase_elem_counts"].get(k, 0) > 0
+        }
+        phase_elem_counts = {
+            k: int(c)
+            for k, c in gmsh_metrics_3d["phase_elem_counts"].items()
+            if c > 0
+        }
+        num_elements = int(gmsh_metrics_3d["num_elements"])
+        min_vol = float(gmsh_metrics_3d["min_element_volume"])
+        max_vol = float(gmsh_metrics_3d["max_element_volume"])
+        min_jac_out = float(gmsh_metrics_3d["min_jacobian"])
+        max_jac_out = float(gmsh_metrics_3d["max_jacobian"])
+        inverted_count = int(gmsh_metrics_3d["inverted_element_count"])
+        elem_order_out = int(gmsh_metrics_3d["element_order"])
+        elem_types_out = tuple(gmsh_metrics_3d["element_types"])
+        elem_type_counts_out = dict(gmsh_metrics_3d["element_type_counts"])
+        active_phase_names = sorted(phase_elem_counts.keys())
 
     matrix_volume = phase_volumes.get("Matrix", 0.0)
     num_mat = phase_elem_counts.get("Matrix", 0)
@@ -3365,30 +3655,7 @@ def verify_3d_volume_mesh(
     total_volume = float(sum(phase_volumes.values()))
     vf = inclusion_volume / total_volume if total_volume > 0.0 else 0.0
 
-    # Multi-phase topological conformal shared interface verification
-    non_manifold_total = 0
-    phase_bnd_list: List[np.ndarray] = []
-    for gname in sorted(phase_tets.keys()):
-        bnd_g, nm_g = _extract_material_boundary_faces(phase_tets[gname])
-        non_manifold_total += nm_g
-        if bnd_g.shape[0] > 0:
-            phase_bnd_list.append(bnd_g)
-
-    if len(phase_bnd_list) >= 2:
-        all_bnd = np.vstack(phase_bnd_list)
-        uniq_bnd, bnd_counts = np.unique(all_bnd, axis=0, return_counts=True)
-        shared_interface_face_count = int(np.sum(bnd_counts == 2))
-        non_manifold_total += int(np.sum(bnd_counts > 2))
-        exterior_faces = uniq_bnd[bnd_counts == 1]
-    elif len(phase_bnd_list) == 1:
-        shared_interface_face_count = 0
-        exterior_faces = phase_bnd_list[0]
-    else:
-        shared_interface_face_count = 0
-        exterior_faces = np.empty((0, 3), dtype=np.int64)
-
     extent = float(np.linalg.norm(domain.dims)) if domain is not None else 0.0
-
     has_void_pg = any(dim == 2 and name == "VoidSurface" for dim, name in physical_groups)
     if has_voids is not None:
         eff_has_voids = bool(has_voids)
@@ -3399,34 +3666,154 @@ def verify_3d_volume_mesh(
             or (domain is not None and total_volume < domain.volume * (1.0 - 5e-4))
         )
 
-    # Check closed 2-manifold boundary topology on exterior_faces (every undirected edge count == 2)
+    # Multi-phase topological conformal shared interface & closed 2-manifold exterior shell verification
+    non_manifold_total = 0
     bad_boundary_edge_count = 0
-    if exterior_faces.shape[0] > 0:
-        ext_edges = np.vstack(
-            (
-                exterior_faces[:, [0, 1]],
-                exterior_faces[:, [1, 2]],
-                exterior_faces[:, [2, 0]],
-            )
-        )
-        ext_edges = np.sort(ext_edges, axis=1)
-        _, edge_counts = np.unique(ext_edges, axis=0, return_counts=True)
-        bad_boundary_edge_count = int(np.sum(edge_counts != 2))
-
     void_surface_face_count = 0
-    if domain is not None and exterior_faces.shape[0] > 0:
-        ext_tol = max(extent * 1e-4, 1e-12)
-        p0 = coords_sorted[exterior_faces[:, 0]]
-        p1 = coords_sorted[exterior_faces[:, 1]]
-        p2 = coords_sorted[exterior_faces[:, 2]]
-        on_box = np.zeros(exterior_faces.shape[0], dtype=bool)
-        for face in domain.boundaries:
-            d0 = np.abs(face.get_signed_distance(p0))
-            d1 = np.abs(face.get_signed_distance(p1))
-            d2 = np.abs(face.get_signed_distance(p2))
-            on_box |= (d0 <= ext_tol) & (d1 <= ext_tol) & (d2 <= ext_tol)
 
-        off_box_count = int(np.sum(~on_box))
+    if is_pure_tet4:
+        phase_bnd_list: List[np.ndarray] = []
+        for gname in sorted(phase_tets.keys()):
+            bnd_g, nm_g = _extract_material_boundary_faces(phase_tets[gname])
+            non_manifold_total += nm_g
+            if bnd_g.shape[0] > 0:
+                phase_bnd_list.append(bnd_g)
+
+        if len(phase_bnd_list) >= 2:
+            all_bnd = np.vstack(phase_bnd_list)
+            uniq_bnd, bnd_counts = np.unique(all_bnd, axis=0, return_counts=True)
+            shared_interface_face_count = int(np.sum(bnd_counts == 2))
+            non_manifold_total += int(np.sum(bnd_counts > 2))
+            exterior_tris = uniq_bnd[bnd_counts == 1]
+        elif len(phase_bnd_list) == 1:
+            shared_interface_face_count = 0
+            exterior_tris = phase_bnd_list[0]
+        else:
+            shared_interface_face_count = 0
+            exterior_tris = np.empty((0, 3), dtype=np.int64)
+
+        if exterior_tris.shape[0] > 0:
+            ext_edges = np.vstack(
+                (
+                    exterior_tris[:, [0, 1]],
+                    exterior_tris[:, [1, 2]],
+                    exterior_tris[:, [2, 0]],
+                )
+            )
+            ext_edges = np.sort(ext_edges, axis=1)
+            _, edge_counts = np.unique(ext_edges, axis=0, return_counts=True)
+            bad_boundary_edge_count = int(np.sum(edge_counts != 2))
+
+        if domain is not None and exterior_tris.shape[0] > 0:
+            ext_tol = max(extent * 1e-4, 1e-12)
+            p0 = coords_sorted[exterior_tris[:, 0]]
+            p1 = coords_sorted[exterior_tris[:, 1]]
+            p2 = coords_sorted[exterior_tris[:, 2]]
+            on_box = np.zeros(exterior_tris.shape[0], dtype=bool)
+            for face in domain.boundaries:
+                d0 = np.abs(face.get_signed_distance(p0))
+                d1 = np.abs(face.get_signed_distance(p1))
+                d2 = np.abs(face.get_signed_distance(p2))
+                on_box |= (d0 <= ext_tol) & (d1 <= ext_tol) & (d2 <= ext_tol)
+            off_box_count = int(np.sum(~on_box))
+        else:
+            off_box_count = 0
+
+        ext_all_node_indices = (
+            np.unique(exterior_tris.ravel())
+            if exterior_tris.shape[0] > 0
+            else np.empty((0,), dtype=np.int64)
+        )
+    else:
+        # General mixed tri/quad + linear/quadratic 3D face conformance
+        phase_bnd_records: List[Tuple[Tuple[int, ...], Tuple[int, ...]]] = []
+        for gname in active_phase_names:
+            flist = phase_general_faces.get(gname, [])
+            f_counts: Dict[Tuple[int, ...], int] = {}
+            f_prim_map: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
+            prim_to_all: Dict[Tuple[int, ...], Set[Tuple[int, ...]]] = {}
+            for all_k, cyc_p in flist:
+                f_counts[all_k] = f_counts.get(all_k, 0) + 1
+                f_prim_map[all_k] = cyc_p
+                prim_sorted = tuple(sorted(cyc_p))
+                prim_to_all.setdefault(prim_sorted, set()).add(all_k)
+            for prim_s, full_set in prim_to_all.items():
+                if len(full_set) > 1:
+                    non_manifold_total += len(full_set) - 1
+            for all_k, cnt in f_counts.items():
+                if cnt == 1:
+                    phase_bnd_records.append((all_k, f_prim_map[all_k]))
+                elif cnt > 2:
+                    non_manifold_total += cnt - 2
+
+        cross_counts: Dict[Tuple[int, ...], int] = {}
+        cross_prim_map: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
+        cross_prim_to_all: Dict[Tuple[int, ...], Set[Tuple[int, ...]]] = {}
+        for all_k, cyc_p in phase_bnd_records:
+            cross_counts[all_k] = cross_counts.get(all_k, 0) + 1
+            cross_prim_map[all_k] = cyc_p
+            prim_s = tuple(sorted(cyc_p))
+            cross_prim_to_all.setdefault(prim_s, set()).add(all_k)
+
+        if not detected_cohesive_set:
+            for prim_s, full_set in cross_prim_to_all.items():
+                if len(full_set) > 1:
+                    non_manifold_total += len(full_set) - 1
+
+        shared_interface_face_count = int(sum(1 for c in cross_counts.values() if c == 2))
+        non_manifold_total += int(sum(c - 2 for c in cross_counts.values() if c > 2))
+
+        ext_records = [
+            (all_k, cross_prim_map[all_k])
+            for all_k, c in cross_counts.items()
+            if c == 1
+        ]
+
+        # Closed 2-manifold exterior shell check via undirected primary-corner perimeter edges
+        perim_edge_counts: Dict[Tuple[int, int], int] = {}
+        tri_rows: List[Tuple[int, int, int]] = []
+        off_box_count = 0
+        ext_tol = max(extent * 1e-4, 1e-12)
+        all_ext_nids: Set[int] = set()
+
+        for all_k, cyc_p in ext_records:
+            all_ext_nids.update(all_k)
+            m_c = len(cyc_p)
+            for k in range(m_c):
+                u = cyc_p[k]
+                v = cyc_p[(k + 1) % m_c]
+                ek = (u, v) if u < v else (v, u)
+                perim_edge_counts[ek] = perim_edge_counts.get(ek, 0) + 1
+            if m_c == 3:
+                tri_rows.append((cyc_p[0], cyc_p[1], cyc_p[2]))
+            elif m_c == 4:
+                tri_rows.append((cyc_p[0], cyc_p[1], cyc_p[2]))
+                tri_rows.append((cyc_p[0], cyc_p[2], cyc_p[3]))
+
+            if domain is not None:
+                c_pts = coords_sorted[list(cyc_p)]
+                face_on_box = any(
+                    bool(np.all(np.abs(bface.get_signed_distance(c_pts)) <= ext_tol))
+                    for bface in domain.boundaries
+                )
+                if not face_on_box:
+                    off_box_count += 1
+
+        bad_boundary_edge_count = int(
+            sum(1 for cnt in perim_edge_counts.values() if cnt != 2)
+        )
+        exterior_tris = (
+            np.asarray(tri_rows, dtype=np.int64)
+            if tri_rows
+            else np.empty((0, 3), dtype=np.int64)
+        )
+        ext_all_node_indices = (
+            np.asarray(sorted(all_ext_nids), dtype=np.int64)
+            if all_ext_nids
+            else np.empty((0,), dtype=np.int64)
+        )
+
+    if domain is not None:
         if eff_has_voids:
             void_surface_face_count = off_box_count
             non_conformal_internal_face_count = non_manifold_total + bad_boundary_edge_count
@@ -3435,10 +3822,9 @@ def verify_3d_volume_mesh(
                 off_box_count + non_manifold_total + bad_boundary_edge_count
             )
     else:
-        on_box = np.ones(exterior_faces.shape[0], dtype=bool)
         non_conformal_internal_face_count = non_manifold_total + bad_boundary_edge_count
 
-    num_nonempty_phases = len(phase_tets)
+    num_nonempty_phases = len(active_phase_names)
     if num_nonempty_phases >= 2:
         conformal_interface = bool(
             (shared_interface_face_count > 0 or eff_has_voids)
@@ -3480,12 +3866,11 @@ def verify_3d_volume_mesh(
         face_tol = max(extent * 1e-5, 1e-12)
         per_tol = per_tol_opt if per_tol_opt is not None else max(extent * 1e-5, 1e-12)
 
-        if exterior_faces.shape[0] > 0:
-            ext_node_indices = np.unique(exterior_faces.ravel())
-            ext_coords = coords_sorted[ext_node_indices]
-            fp0 = coords_sorted[exterior_faces[:, 0]]
-            fp1 = coords_sorted[exterior_faces[:, 1]]
-            fp2 = coords_sorted[exterior_faces[:, 2]]
+        if ext_all_node_indices.size > 0 and exterior_tris.shape[0] > 0:
+            ext_coords = coords_sorted[ext_all_node_indices]
+            fp0 = coords_sorted[exterior_tris[:, 0]]
+            fp1 = coords_sorted[exterior_tris[:, 1]]
+            fp2 = coords_sorted[exterior_tris[:, 2]]
             face_areas = 0.5 * np.linalg.norm(np.cross(fp1 - fp0, fp2 - fp0), axis=1)
         else:
             ext_coords = np.empty((0, 3), dtype=np.float64)
@@ -3581,6 +3966,7 @@ def verify_3d_volume_mesh(
         num_elements > 0
         and unassigned_3d_elements == 0
         and inverted_count == 0
+        and min_jac_out > 0.0
         and conformal_interface
         and vol_ok
         and (periodicity_passed if periodicity_checked else True)
@@ -3618,4 +4004,9 @@ def verify_3d_volume_mesh(
         phase_volumes=phase_volumes,
         cohesive_element_count=cohesive_element_count,
         cohesive_groups=tuple(detected_cohesive_groups),
+        element_order=elem_order_out,
+        element_types=elem_types_out,
+        element_type_counts=elem_type_counts_out,
+        min_jacobian=min_jac_out,
+        max_jacobian=max_jac_out,
     )

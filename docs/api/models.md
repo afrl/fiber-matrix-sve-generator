@@ -6,6 +6,15 @@
 ## 2D Fiber
 ::: fiber_matrix.models.fiber
 
+## 2D Parametric & Irregular Cross-Sections
+::: fiber_matrix.models.cross_section
+
+## 2D Irregular Particles & Voids
+::: fiber_matrix.models.irregular_2d
+
+## 2D Pores & Defects
+::: fiber_matrix.models.defects_2d
+
 ## 3D Box Domain & Boundaries
 ::: fiber_matrix.models.boundary_3d
 

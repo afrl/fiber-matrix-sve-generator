@@ -1,5 +1,7 @@
 from . import analysis, export
 from .analysis import (
+    EnsembleStatisticsReport,
+    MetricEnsembleSummary,
     NearestNeighborSpacingResult,
     OrientationTensorResult,
     RDFResult,
@@ -7,6 +9,7 @@ from .analysis import (
     VoidConnectivityResult,
     VoronoiLocalVFResult,
     analyze_void_connectivity,
+    compute_ensemble_statistics,
     compute_nearest_neighbor_spacing,
     compute_orientation_tensor,
     compute_rdf,
@@ -49,12 +52,27 @@ from .generation.defects_2d import (
     generate_matrix_microcracks_2d,
     insert_pores_2d,
 )
+from .generation.ensemble import (
+    RealizationRecord,
+    SVEEnsembleConfig,
+    SVEEnsembleResult,
+    SVEEnsembleRunner,
+    derive_realization_seeds,
+    run_sve_ensemble,
+)
 from .generation.hybrid_rve_3d import (
     HybridPackingResult3D,
     HybridPackingSolver3D,
     HybridRVE3D,
     HybridVerificationReport3D,
     verify_hybrid_packing_3d,
+)
+from .generation.irregular_packing_2d import (
+    ClearanceReport2D,
+    IrregularParticleRVE2D,
+    VoidPackingRVE2D,
+    compute_2d_packing_clearance,
+    compute_2d_pair_boundary_distance,
 )
 from .generation.laminate_3d import (
     LaminatePackingReport,
@@ -102,18 +120,30 @@ from .meshing import (
     HybridMesh3DQualityReport,
     HybridMesh3DResult,
     HybridMesher3D,
+    IrregularMesh2DResult,
+    IrregularMesher2D,
     LaminateMesh3DResult,
     LaminateMeshVerificationReport,
     LaminateMesher3D,
+    Mesh2DQualityReport,
+    Mesh2DResult,
     Mesh3DQualityReport,
     Mesh3DResult,
+    MeshControls,
+    MeshConvergenceResult,
+    MeshRefinementLevel,
+    QoIConvergenceMetrics,
     RigidNURBSMesher3D,
     ShapedFiberMesher2D,
     ShapedMesh2DResult,
     SweptShapedFiberMesher3D,
+    VoidMesher2D,
     VoidMesher3D,
+    evaluate_convergence_metrics,
     insert_cohesive_elements,
+    run_mesh_convergence,
     split_mesh_interfaces,
+    verify_2d_mesh,
     verify_3d_volume_mesh,
     verify_cohesive_mesh,
     verify_hybrid_3d_volume_mesh,
@@ -137,6 +167,14 @@ from .models.defects_2d import (
     DebondArc2D,
     MatrixMicrocrack2D,
     Pore2D,
+)
+from .models.irregular_2d import (
+    IrregularParticle2D,
+    IrregularVoid2D,
+    ParticleShapeDescriptor2D,
+    VoidShapeDescriptor2D,
+    generate_irregular_particle_2d,
+    generate_irregular_void_2d,
 )
 from .models.laminate import (
     InterlaminarVoidSpec,
@@ -232,7 +270,42 @@ __all__ = [
     "Mesh3DResult",
     "Mesh3DQualityReport",
     "verify_3d_volume_mesh",
-    # Coatings / Interphases & Zero-Thickness Cohesive Zone Elements (R1)
+    # 2D Irregular Shapes, Minimum Distance Control & Conforming Meshing
+    "ParticleShapeDescriptor2D",
+    "VoidShapeDescriptor2D",
+    "generate_irregular_particle_2d",
+    "generate_irregular_void_2d",
+    "IrregularParticle2D",
+    "IrregularVoid2D",
+    "compute_2d_pair_boundary_distance",
+    "ClearanceReport2D",
+    "compute_2d_packing_clearance",
+    "IrregularParticleRVE2D",
+    "VoidPackingRVE2D",
+    "IrregularMesh2DResult",
+    "IrregularMesher2D",
+    "VoidMesher2D",
+    # 2D & 3D Mesh Controls, Quality Verification & Mesh Convergence
+    "MeshControls",
+    "Mesh2DResult",
+    "Mesh2DQualityReport",
+    "verify_2d_mesh",
+    "MeshRefinementLevel",
+    "QoIConvergenceMetrics",
+    "MeshConvergenceResult",
+    "evaluate_convergence_metrics",
+    "run_mesh_convergence",
+    # 2D & 3D SVE Ensembles & Statistical Analysis
+    "MetricEnsembleSummary",
+    "EnsembleStatisticsReport",
+    "compute_ensemble_statistics",
+    "derive_realization_seeds",
+    "SVEEnsembleConfig",
+    "RealizationRecord",
+    "SVEEnsembleResult",
+    "SVEEnsembleRunner",
+    "run_sve_ensemble",
+    # Coatings / Interphases & Zero-Thickness Cohesive Zone Elements
     "CoatingLayerSpec",
     "CoatingSpec",
     "offset_closed_nurbs_shape",
@@ -241,7 +314,7 @@ __all__ = [
     "split_mesh_interfaces",
     "insert_cohesive_elements",
     "verify_cohesive_mesh",
-    # Non-Circular 2D & 3D Swept/Twisted Fibers (R2)
+    # Non-Circular 2D & 3D Swept/Twisted Fibers
     "CrossSection2D",
     "ShapedFiber2D",
     "ShapedPackingResult2D",
@@ -255,7 +328,7 @@ __all__ = [
     "measure_discrete_twist",
     "SweptShapedFiber3D",
     "SweptShapedFiberMesher3D",
-    # Multi-Phase Hybrid 3D RVEs, 2D Defects & Orientation-Tensor Sampling (R3)
+    # Multi-Phase Hybrid 3D RVEs, 2D Defects & Orientation-Tensor Sampling
     "HybridPackingResult3D",
     "HybridVerificationReport3D",
     "HybridPackingSolver3D",
@@ -282,7 +355,7 @@ __all__ = [
     "generate_matrix_microcracks_2d",
     "DefectsMesh2DResult",
     "DefectsMesher2D",
-    # Periodic Laminated Composite Unit Cells & Interlaminar Voids (R4)
+    # Periodic Laminated Composite Unit Cells & Interlaminar Voids
     "PlySpec",
     "InterlaminarVoidSpec",
     "LaminateFiber3D",
@@ -292,7 +365,7 @@ __all__ = [
     "LaminateMeshVerificationReport",
     "LaminateMesher3D",
     "verify_laminate_mesh",
-    # Microstructural Characterization (R5)
+    # Microstructural Characterization
     "RDFResult",
     "compute_rdf",
     "RipleyResult",
@@ -305,7 +378,7 @@ __all__ = [
     "analyze_void_connectivity",
     "OrientationTensorResult",
     "compute_orientation_tensor",
-    # Orientation Basis & Voxel/FFT Export (R5)
+    # Orientation Basis & Voxel/FFT Export
     "OrientationFieldResult",
     "OrientationVerificationReport",
     "compute_element_orientations",

@@ -4,11 +4,12 @@ A Python library for generating Representative Volume Elements (RVEs) and Statis
 
 ## Features
 
-- **2D Geometric Generation**:
-  - Random or user-specified fiber placement with deterministic overlap resolution (`np.random.seed`).
+- **2D Geometric Generation & Irregular Shapes**:
+  - Random or user-specified fiber placement with deterministic overlap resolution (`np.random.seed`) and optional explicit minimum inter-shape clearance (`min_distance >= 0`).
   - Square, rectangular, regular hexagonal, and arbitrary simple polygon RVE/SVE domains.
   - Periodic (ghost fibers + corner periodic images), finite wall, reflection-symmetric, and per-edge mixed boundary conditions.
   - Monodisperse, Gaussian polydisperse, and custom/bimodal hybrid fiber radius distributions.
+  - **2D Irregular Solid Inclusions & Voids**: Parametric smooth $C^2$ cubic B-spline and polygonal irregular particles (`ParticleShapeDescriptor2D`, `IrregularParticleRVE2D`) and irregular voids/pores (`VoidShapeDescriptor2D`, `VoidPackingRVE2D`) with exact continuous boundary clearance verification (`compute_2d_packing_clearance`) and conforming 2D meshing (`IrregularMesher2D`, `VoidMesher2D`).
 - **3D Microstructure Packing**:
   - **3D Deformable Cylinders (Euler-Bernoulli Beam Theory)**: Models both finite-length (chopped) and infinite-length continuous (`continuous=True` or `fiber_length=math.inf`) misaligned 3D fibers (`DeformableCylinderRVE3D`, `DeformableCylinder3D`, `BeamEndCondition`) with coupled transverse beam bending (and $C^\infty$ periodic waviness for 3D-periodic continuous fibers) and rigid-body contact relaxation inside `PERIODIC`, `FINITE`, `SYMMETRIC`, or per-face mixed `BoxDomain3D` domains, verified via `verify_cylinder_packing`.
   - **3D Rigid Closed Irregular NURBS Particles**: Generates distinct watertight genus-0 irregular shapes (`ParticleShapeDescriptor`, `generate_nerds_nurbs_particle`, `ClosedNURBSShape`) and solves non-overlapping packing via rigid translation and SO(3) quaternion rotation (`RigidNURBSPackingRVE3D`), independently verified for clearance and strict rigidity (`verify_nurbs_packing_independent`).
@@ -17,6 +18,9 @@ A Python library for generating Representative Volume Elements (RVEs) and Statis
   - Unstructured 2D surface meshes and extruded 3D volume meshes (tetrahedral or recombined prism/wedge elements) via GMSH OpenCASCADE boolean fragmentation with periodic node verification (`KDTree`).
   - **Native 3D Conforming Volume Meshing**: Exact OpenCASCADE curved swept pipes (`DeformableCylinderMesher3D`) and Boehm knot-insertion split closed NURBS solids (`RigidNURBSMesher3D`) with conformal shared matrix/inclusion interfaces, physical volume/surface/interface/anchor groups, bidirectional 3D periodicity enforcement, and independent mesh quality verification (`verify_3d_volume_mesh`).
   - Automatic physical group tagging for `Matrix`, `Fibers` / `Particles`, optional material-specific or composite 3D boundary surfaces, optional `Interface` surfaces, and mechanical 3D anchor nodes (`anchor_xyz`, `anchor_yz`, `anchor_z`).
+  - **Unified 2D & 3D Mesh Controls & Mesh Convergence**: `MeshControls` across all 2D and 3D RVE meshers covering linear/quadratic element order (`element_order=1, 2`, full Lagrange or serendipity), element type/recombination (`tri`, `quad`, `quad_dominant`, `tet`, `hex`, `prism`), and local proximity/gap, curvature, and grading/transition sizing, paired with systematic Richardson/GCI mesh convergence (`run_mesh_convergence`, `evaluate_convergence_metrics`).
+- **2D & 3D SVE Ensembles & Statistical Analysis**:
+  - Reproducible RNG-isolated multi-seed SVE realization generation and batch meshing across 8 built-in 2D/3D modes (`SVEEnsembleConfig`, `SVEEnsembleRunner`, `run_sve_ensemble`), with exact sample/population statistics, Student-*t* confidence intervals, running estimators, and JSON/CSV export (`compute_ensemble_statistics`).
 - **2D & 3D Visualization**:
   - 2D Matplotlib plotting (`draw_rve`) and animated GIF export of 2D packing relaxation.
   - **3D Static Visualization**: Lambertian-shaded 3D microstructure renders (`draw_cylinders_3d`, `draw_nurbs_particles_3d`, `save_*_figure_3d`) and octant/planar cutaway conforming 3D tetrahedral mesh renders (`draw_mesh_3d`, `save_mesh_figure_3d`).
@@ -597,6 +601,121 @@ save_voids_figure_3d(rve.voids, rve.domain, "voids_3d.png", color_by="sphericity
 save_mesh_figure_3d(mesh_result.msh_path, "porous_3d_mesh.png", cutaway="octant")
 ```
 
+### 7. 2D Irregular Solid Inclusions, Voids & Minimum Clearance (`min_distance`)
+
+Generate distinct 2D irregular solid inclusions (`ParticleShapeDescriptor2D`, `IrregularParticleRVE2D`) and irregular voids/pores (`VoidShapeDescriptor2D`, `VoidPackingRVE2D`), enforce an explicit minimum boundary-to-boundary clearance `min_distance > 0` across interior and periodic images, and generate conforming 2D meshes (see [`examples/irregular_shapes_and_voids_2d.py`](examples/irregular_shapes_and_voids_2d.py)):
+
+```python
+from fiber_matrix import (
+    BoundaryType,
+    IrregularParticleRVE2D,
+    ParticleShapeDescriptor2D,
+    VoidShapeDescriptor2D,
+    compute_2d_packing_clearance,
+    verify_2d_mesh,
+)
+
+# 1. Pack irregular 2D solid particles with explicit min_distance >= 0.18
+descs = [
+    ParticleShapeDescriptor2D(
+        equivalent_radius=1.0, aspect_ratio=1.35, roughness=0.22, angularity=0.25, seed=10 + i
+    )
+    for i in range(6)
+]
+rve = IrregularParticleRVE2D()
+rve.initialize_rectangle_rve(
+    num_particles=len(descs),
+    vf=0.32,
+    boundary_type=BoundaryType.PERIODIC,
+    shape_descriptors=descs,
+    seed=42,
+)
+rve.solve(min_distance=0.18, seed=42)
+
+# 2. Insert interstitial irregular pores while maintaining clearance >= 0.12
+pore_descs = [VoidShapeDescriptor2D.interstitial_pore(equivalent_radius=0.45, seed=90 + i) for i in range(2)]
+rve.insert_pores(num_pores=2, void_vf=0.03, min_distance=0.12, shape_descriptors=pore_descs, seed=99)
+
+clearance = compute_2d_packing_clearance([*rve.particles, *rve.pores], rve.boundaries, min_distance=0.12)
+assert clearance.passed and clearance.min_pairwise_distance >= 0.12
+
+# 3. Generate a conforming periodic 2D mesh and verify signed Jacobians & periodicity
+mesh_res = rve.create_mesh("irregular_2d_rve", mesh_size_factor=0.55, check_periodicity=True)
+quality = verify_2d_mesh(mesh_res.msh_path, rve.boundaries, check_periodicity=True, has_voids=True)
+assert quality.passed and quality.periodicity_passed
+```
+
+### 8. 2D & 3D Mesh Controls and Systematic Mesh Convergence
+
+Configure linear or quadratic elements (`element_order=1, 2`), element recombination (`tri`, `quad`, `quad_dominant`, `tet`, `hex`, `prism`), and local proximity/gap, curvature, and grading sizing via `MeshControls`, and evaluate systematic Richardson/Roache GCI mesh convergence on fixed 2D or 3D microstructures via `run_mesh_convergence` (see [`examples/mesh_controls_and_convergence.py`](examples/mesh_controls_and_convergence.py)):
+
+```python
+from fiber_matrix import (
+    IrregularParticleRVE2D,
+    MeshControls,
+    run_mesh_convergence,
+    verify_2d_mesh,
+)
+
+rve = IrregularParticleRVE2D()
+rve.initialize_rectangle_rve(num_particles=4, vf=0.30, seed=17)
+rve.solve(min_distance=0.14, seed=17)
+
+# Quadratic pure-quadrilateral mesh with proximity, curvature, and interface-grading sizing
+controls = MeshControls(
+    element_order=2,
+    element_type="quad",
+    mesh_size=0.65,
+    proximity_sizing=True,
+    min_gap_elements=3,
+    curvature_sizing=True,
+    elements_per_2pi=24.0,
+    grading_sizing=True,
+    interface_size=0.24,
+    matrix_size=0.65,
+    transition_dist_max=0.60,
+)
+quad_res = rve.create_mesh("irregular_quad2", mesh_controls=controls, check_periodicity=True)
+assert verify_2d_mesh(quad_res.msh_path, rve.boundaries, check_periodicity=True).passed
+
+# Fixed-microstructure coarse-to-fine convergence study with user callback
+conv = run_mesh_convergence(
+    rve,
+    coarse_mesh_size=0.95,
+    num_levels=3,
+    refinement_ratio=1.55,
+    output_dir="conv_study_2d",
+    mesh_controls=MeshControls(element_order=1, element_type="tri"),
+    callback=lambda lvl: {"specific_interface": lvl.builtin_qois["interface_measure"] / lvl.builtin_qois["total_measure"]},
+)
+print(conv.qoi_metrics["specific_interface"].to_dict())
+```
+
+### 9. Reproducible Multi-Seed 2D & 3D SVE Ensembles
+
+Generate RNG-isolated multi-seed 2D and 3D SVE realization ensembles (`"circular_2d"`, `"shaped_2d"`, `"irregular_2d"`, `"porous_2d"`, `"extruded_3d"`, `"cylinders_3d"`, `"nurbs_particles_3d"`, `"porous_3d"`, or `"custom"`), batch-mesh all realizations, and export aggregated Student-*t* confidence intervals to JSON/CSV (see [`examples/sve_ensemble_2d_3d.py`](examples/sve_ensemble_2d_3d.py)):
+
+```python
+from fiber_matrix import BoundaryType, MeshControls, SVEEnsembleConfig, run_sve_ensemble
+
+cfg = SVEEnsembleConfig(
+    mode="irregular_2d",
+    num_realizations=4,
+    master_seed=2026,
+    rve_kwargs={"num_particles": 5, "vf": 0.32, "boundary_type": BoundaryType.PERIODIC},
+    solve_kwargs={"min_distance": 0.14},
+    generate_meshes=True,
+    output_dir="sve_2d_batch",
+    mesh_controls=MeshControls(element_order=1, element_type="tri", mesh_size=0.75),
+    confidence_level=0.95,
+)
+ens = run_sve_ensemble(cfg)
+vf_summary = ens.statistics["inclusion_fraction"]
+print(f"VF mean={vf_summary.mean:.4f}, 95% CI=[{vf_summary.ci_low:.4f}, {vf_summary.ci_high:.4f}]")
+ens.save_summary_json("sve_2d_summary.json")
+ens.save_realizations_csv("sve_2d_realizations.csv")
+```
+
 ## Documentation
 
 Full API documentation is published on GitHub Pages at:
@@ -626,11 +745,11 @@ GitHub Pages.
 ## Project Structure
 
 - `fiber_matrix/`: Main package source.
-  - `models/`: 2D and 3D geometric entities (`fiber.py`, `boundary.py`, `boundary_3d.py`, `beam.py`, `cylinder_3d.py`, `nurbs.py`, `nurbs_generator.py`, `rigid_particle_3d.py`, `void_3d.py`, `coating.py`, `cross_section.py`, `shaped_fiber_3d.py`, `defects_2d.py`, `laminate.py`).
-  - `generation/`: 2D fiber/shaped placement (`placement.py`, `shaped_packing_2d.py`, `defects_2d.py`), 3D deformable cylinder & orientation-tensor packing (`cylinder_packing_3d.py`, `orientation_sampling.py`), 3D rigid NURBS & void insertion (`nurbs_collision.py`, `nurbs_packing_3d.py`, `void_insertion_3d.py`), and 3D hybrid/laminate RVEs (`hybrid_rve_3d.py`, `laminate_3d.py`).
-  - `meshing/`: GMSH OpenCASCADE meshers for 2D (`gmsh_mesher.py`, `shaped_mesher_2d.py`, `defects_mesher_2d.py`), extruded 3D (`gmsh_mesher_3d.py`), native 3D conforming cylinders, NURBS particles, voids, hybrid & laminate RVEs (`gmsh_mesher_3d_packing.py`, `shaped_mesher_3d.py`, `hybrid_mesher_3d.py`, `laminate_mesher_3d.py`), and zero-thickness cohesive zone element splitting (`cohesive.py`).
+  - `models/`: 2D and 3D geometric entities (`fiber.py`, `boundary.py`, `irregular_2d.py`, `boundary_3d.py`, `beam.py`, `cylinder_3d.py`, `nurbs.py`, `nurbs_generator.py`, `rigid_particle_3d.py`, `void_3d.py`, `coating.py`, `cross_section.py`, `shaped_fiber_3d.py`, `defects_2d.py`, `laminate.py`).
+  - `generation/`: 2D fiber/shaped/irregular placement & clearance (`placement.py`, `shaped_packing_2d.py`, `irregular_packing_2d.py`, `defects_2d.py`), 3D deformable cylinder & orientation-tensor packing (`cylinder_packing_3d.py`, `orientation_sampling.py`), 3D rigid NURBS & void insertion (`nurbs_collision.py`, `nurbs_packing_3d.py`, `void_insertion_3d.py`), 3D hybrid/laminate RVEs (`hybrid_rve_3d.py`, `laminate_3d.py`), and multi-seed 2D/3D SVE ensembles (`ensemble.py`).
+  - `meshing/`: GMSH OpenCASCADE meshers for 2D (`gmsh_mesher.py`, `irregular_mesher_2d.py`, `shaped_mesher_2d.py`, `defects_mesher_2d.py`), extruded 3D (`gmsh_mesher_3d.py`), native 3D conforming cylinders, NURBS particles, voids, hybrid & laminate RVEs (`gmsh_mesher_3d_packing.py`, `shaped_mesher_3d.py`, `hybrid_mesher_3d.py`, `laminate_mesher_3d.py`), unified 2D/3D controls & convergence (`mesh_controls.py`, `convergence.py`), and zero-thickness cohesive zone element splitting (`cohesive.py`).
   - `export/`: Per-element local material orientation field export (`orientation.py`) and periodic voxel/FFT rasterization to `.vti`, `.npy`, and HDF5 (`voxel.py`).
-  - `analysis/`: Quantitative microstructure characterization (`spatial.py`, `voronoi.py`, `pores.py`, `orientation.py`).
+  - `analysis/`: Quantitative microstructure characterization & SVE ensemble statistics (`ensemble_stats.py`, `spatial.py`, `voronoi.py`, `pores.py`, `orientation.py`).
   - `visualization/`: 2D plotting (`plotting.py`), 3D static microstructure, void & cutaway mesh plotting (`plotting_3d.py`), 3D packing-relaxation GIF exporters (`animation_3d.py`), and interactive 3D Matplotlib viewer (`viewer_3d.py`).
 - `docs/`: Documentation source files and 2D/3D gallery assets (`docs/assets/gallery/`).
 - `examples/`: Runnable 2D, extruded 3D, and native 3D example scripts plus gallery generators (`generate_gallery.py`, `generate_gallery_3d.py`).

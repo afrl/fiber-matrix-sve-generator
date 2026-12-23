@@ -10,7 +10,7 @@ hollow-lumen ``"void"`` or ``"matrix"`` support.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -32,6 +32,12 @@ from fiber_matrix.generation.shaped_packing_2d import (
     _compute_rve_area,
     _extract_periodic_shifts,
     _wrap_point_in_boundaries,
+)
+from fiber_matrix.meshing.mesh_controls import (
+    MeshControls,
+    apply_mesh_controls_elements_2d,
+    compute_gmsh_2d_surface_metrics,
+    configure_gmsh_sizing_2d,
 )
 from fiber_matrix.models.boundary import BoundaryType, LinearBoundary
 
@@ -55,6 +61,11 @@ class ShapedMesh2DResult:
     periodicity_checked: bool
     periodicity_passed: bool
     periodic_max_discrepancies: Dict[str, float]
+    element_order: int = 1
+    element_types: Tuple[int, ...] = (2,)
+    element_type_counts: Dict[str, int] = field(default_factory=dict)
+    min_jacobian: float = 0.0
+    max_jacobian: float = 0.0
 
 
 def _check_gmsh() -> None:
@@ -88,20 +99,33 @@ class ShapedFiberMesher2D:
     def _build_closed_wire_2d(
         points_scaled: np.ndarray, *, sharp_polygon: bool
     ) -> Tuple[int, List[int], List[int]]:
-        """Create a closed 2D OCC wire from scaled 2D points (either line loop or periodic B-spline)."""
-        pt_tags = [
-            gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
-            for p in points_scaled
-        ]
+        """Create a closed 2D OCC wire from scaled 2D points (either line loop or uniform periodic cubic B-spline)."""
         curve_tags: List[int] = []
         if sharp_polygon:
+            pt_tags = [
+                gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
+                for p in points_scaled
+            ]
             n = len(pt_tags)
             for i in range(n):
                 curve_tags.append(
                     int(gmsh.model.occ.addLine(pt_tags[i], pt_tags[(i + 1) % n]))
                 )
         else:
-            c_tag = int(gmsh.model.occ.addBSpline(pt_tags + [pt_tags[0]], degree=3))
+            c_occ = np.roll(points_scaled, 1, axis=0)
+            pt_tags = [
+                gmsh.model.occ.addPoint(float(p[0]), float(p[1]), 0.0)
+                for p in c_occ
+            ]
+            n = len(pt_tags)
+            c_tag = int(
+                gmsh.model.occ.addBSpline(
+                    pt_tags + [pt_tags[0]],
+                    degree=3,
+                    knots=list(np.linspace(0.0, 1.0, n + 1)),
+                    multiplicities=[1] * (n + 1),
+                )
+            )
             curve_tags.append(c_tag)
         wire_tag = int(gmsh.model.occ.addWire(curve_tags))
         return wire_tag, curve_tags, pt_tags
@@ -122,6 +146,7 @@ class ShapedFiberMesher2D:
         boundaries: Sequence[LinearBoundary],
         *,
         mesh_size_factor: Optional[float] = None,
+        mesh_controls: Optional[MeshControls] = None,
         check_periodicity: bool = True,
         hollow_lumen_mode: str = "void",
         visualize_gui: bool = False,
@@ -159,6 +184,10 @@ class ShapedFiberMesher2D:
                 )
         else:
             msf = None
+        if mesh_controls is not None and not isinstance(mesh_controls, MeshControls):
+            raise ValueError(
+                f"mesh_controls must be a MeshControls instance or None, got {type(mesh_controls).__name__}."
+            )
 
         fiber_list = list(fibers)
         rve_verts = _boundary_polygon_vertices(boundaries)
@@ -410,7 +439,7 @@ class ShapedFiberMesher2D:
                 pg_f = gmsh.model.addPhysicalGroup(2, final_fiber_tags)
                 gmsh.model.setPhysicalName(2, pg_f, "Fibers")
 
-            # 7. Mesh sizing
+            # 7. Mesh sizing & element generation
             if msf is None:
                 if fiber_list:
                     min_feat = min(f.section.inscribed_radius for f in fiber_list)
@@ -420,12 +449,31 @@ class ShapedFiberMesher2D:
             else:
                 target_h = msf
 
-            gmsh.option.setNumber("Mesh.MeshSizeMin", 0.1 * target_h)
-            gmsh.option.setNumber("Mesh.MeshSizeMax", target_h)
-            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 18)
-            gmsh.model.mesh.setSize(gmsh.model.getEntities(0), target_h)
-
-            gmsh.model.mesh.generate(2)
+            if mesh_controls is not None:
+                ext_curves = sorted(
+                    {t for tlist in boundary_line_map.values() for t in tlist}
+                )
+                configure_gmsh_sizing_2d(
+                    mesh_controls,
+                    base_size=target_h,
+                    rve_extent=rve_extent,
+                    boundaries=boundaries,
+                    periodic_shifts=shifts,
+                    exterior_curves=ext_curves,
+                )
+                apply_mesh_controls_elements_2d(
+                    mesh_controls,
+                    rve_extent=rve_extent,
+                    boundaries=boundaries,
+                    boundary_line_map=boundary_line_map,
+                    periodic_pairs=periodic_pairs,
+                )
+            else:
+                gmsh.option.setNumber("Mesh.MeshSizeMin", 0.1 * target_h)
+                gmsh.option.setNumber("Mesh.MeshSizeMax", target_h)
+                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 18)
+                gmsh.model.mesh.setSize(gmsh.model.getEntities(0), target_h)
+                gmsh.model.mesh.generate(2)
 
             if visualize_gui:  # pragma: no cover - interactive GUI
                 gmsh.fltk.run()
@@ -462,40 +510,20 @@ class ShapedFiberMesher2D:
                                 f"secondary={len(s_pts)}, max_discrepancy={disc:.3e} > tol={per_tol:.3e}."
                             )
 
-            # 9. Compute exact mesh areas and element quality
-            node_tags, coords_flat, _ = gmsh.model.mesh.getNodes()
-            ntags_arr = np.asarray(node_tags, dtype=np.int64)
-            coords_arr = np.asarray(coords_flat, dtype=np.float64).reshape(-1, 3)[:, :2]
-            order = np.argsort(ntags_arr)
-            ntags_sorted = ntags_arr[order]
-            coords_sorted = coords_arr[order]
-
-            def _extract_tris(surf_tags: Sequence[int]) -> np.ndarray:
-                chunks: List[np.ndarray] = []
-                for stag in surf_tags:
-                    etypes, _, enodes = gmsh.model.mesh.getElements(2, int(stag))
-                    for et, en in zip(etypes, enodes):
-                        if int(et) == 2 and len(en) > 0:
-                            raw = np.asarray(en, dtype=np.int64).reshape(-1, 3)
-                            chunks.append(np.searchsorted(ntags_sorted, raw))
-                return np.vstack(chunks) if chunks else np.empty((0, 3), dtype=np.int64)
-
-            mat_tris = _extract_tris(final_matrix_tags)
-            fib_tris = _extract_tris(final_fiber_tags)
-            mat_areas = _signed_tri_areas_2d(coords_sorted, mat_tris)
-            fib_areas = _signed_tri_areas_2d(coords_sorted, fib_tris)
-
-            all_areas = (
-                np.concatenate((mat_areas, fib_areas))
-                if (mat_areas.size + fib_areas.size) > 0
-                else np.empty((0,), dtype=np.float64)
+            # 9. Compute exact signed 2D Gauss-quadrature mesh areas and element quality
+            metrics = compute_gmsh_2d_surface_metrics(
+                {
+                    "Matrix": final_matrix_tags,
+                    "Fibers": final_fiber_tags,
+                }
             )
-            min_area = float(np.min(all_areas)) if all_areas.size > 0 else 0.0
-            inverted = int(np.sum(all_areas <= 0.0)) if all_areas.size > 0 else 0
-            fiber_area = float(np.sum(fib_areas))
-            matrix_area = float(np.sum(mat_areas))
+            p_areas = metrics["phase_areas"]
+            fiber_area = float(p_areas.get("Fibers", 0.0))
+            matrix_area = float(p_areas.get("Matrix", 0.0))
             total_area = fiber_area + matrix_area
             area_fraction = fiber_area / rve_area if rve_area > 0.0 else 0.0
+            min_area = float(metrics["min_element_area"])
+            inverted = int(metrics["inverted_element_count"])
 
             physical_groups = tuple(
                 (int(dim), gmsh.model.getPhysicalName(dim, tag))
@@ -515,8 +543,8 @@ class ShapedFiberMesher2D:
             return ShapedMesh2DResult(
                 msh_path=msh_path,
                 vtk_path=vtk_path,
-                num_nodes=int(len(node_tags)),
-                num_elements=int(mat_tris.shape[0] + fib_tris.shape[0]),
+                num_nodes=int(metrics["num_nodes"]),
+                num_elements=int(metrics["num_elements"]),
                 fiber_area=fiber_area,
                 matrix_area=matrix_area,
                 total_area=total_area,
@@ -528,6 +556,11 @@ class ShapedFiberMesher2D:
                 periodicity_checked=bool(check_periodicity and periodic_pairs),
                 periodicity_passed=periodicity_passed,
                 periodic_max_discrepancies=periodic_discs,
+                element_order=int(metrics["element_order"]),
+                element_types=tuple(metrics["element_types"]),
+                element_type_counts=dict(metrics["element_type_counts"]),
+                min_jacobian=float(metrics["min_jacobian"]),
+                max_jacobian=float(metrics["max_jacobian"]),
             )
         finally:
             if gmsh.isInitialized():

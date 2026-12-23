@@ -35,6 +35,20 @@ Each standalone 2D script:
 - Solves fiber overlap and minimum spacing constraints under `PERIODIC`, `FINITE`, `SYMMETRIC`, or mixed per-edge boundaries.
 - Writes `.msh`, `.vtk`, and `.gif` files in `examples/output/`.
 
+## 2D Irregular Shapes, Mesh Controls/Convergence & SVE Ensemble Examples
+
+Use these standalone headless scripts for 2D irregular solid inclusions and voids with `min_distance` clearance enforcement, 2D/3D `MeshControls` and systematic Richardson/GCI mesh convergence, and multi-seed 2D/3D SVE ensembles:
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/irregular_shapes_and_voids_2d.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/mesh_controls_and_convergence.py
+LIBGL_ALWAYS_SOFTWARE=1 MPLBACKEND=Agg python examples/sve_ensemble_2d_3d.py
+```
+
+- `irregular_shapes_and_voids_2d.py`: Packs and meshes a periodic 2D irregular particle + interstitial pore RVE (`ParticleShapeDescriptor2D`, `IrregularParticleRVE2D`) and a finite-wall 2D porous void RVE (`VoidShapeDescriptor2D`, `VoidPackingRVE2D`) with `min_distance > 0`, verifying exact boundary clearance (`compute_2d_packing_clearance`) and 2D mesh quality (`verify_2d_mesh`).
+- `mesh_controls_and_convergence.py`: Demonstrates `MeshControls` (quadratic `element_order=2` 2D pure-quad meshes with proximity, curvature, and interface-grading sizing; 3D periodic all-hexahedral cylinder meshes) and runs systematic 2D and 3D `run_mesh_convergence` studies with user callbacks, Richardson extrapolation, and Roache GCI metrics.
+- `sve_ensemble_2d_3d.py`: Runs reproducible multi-seed 2D (`irregular_2d`) and 3D (`cylinders_3d`) SVE ensembles (`SVEEnsembleConfig`, `run_sve_ensemble`) with batch meshing, exports JSON/CSV statistical summaries, and plots cumulative running-mean and 95% Student-*t* confidence intervals.
+
 ## Native 3D Examples (Deformable Cylinders & Irregular NURBS Particles)
 
 Use these standalone scripts to pack, verify, mesh, and visualize native 3D

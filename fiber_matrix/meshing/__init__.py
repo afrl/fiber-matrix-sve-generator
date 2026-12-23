@@ -5,6 +5,13 @@ from .cohesive import (
     split_mesh_interfaces,
     verify_cohesive_mesh,
 )
+from .convergence import (
+    MeshConvergenceResult,
+    MeshRefinementLevel,
+    QoIConvergenceMetrics,
+    evaluate_convergence_metrics,
+    run_mesh_convergence,
+)
 from .defects_mesher_2d import DefectsMesh2DResult, DefectsMesher2D
 from .gmsh_mesher import GmshMesher
 from .gmsh_mesher_3d import GmshMesher3D
@@ -22,11 +29,22 @@ from .hybrid_mesher_3d import (
     HybridMesher3D,
     verify_hybrid_3d_volume_mesh,
 )
+from .irregular_mesher_2d import (
+    IrregularMesh2DResult,
+    IrregularMesher2D,
+    VoidMesher2D,
+)
 from .laminate_mesher_3d import (
     LaminateMesh3DResult,
     LaminateMeshVerificationReport,
     LaminateMesher3D,
     verify_laminate_mesh,
+)
+from .mesh_controls import (
+    Mesh2DQualityReport,
+    Mesh2DResult,
+    MeshControls,
+    verify_2d_mesh,
 )
 from .shaped_mesher_2d import ShapedFiberMesher2D, ShapedMesh2DResult
 from .shaped_mesher_3d import SweptShapedFiberMesher3D
@@ -40,6 +58,20 @@ __all__ = [
     "Mesh3DResult",
     "Mesh3DQualityReport",
     "verify_3d_volume_mesh",
+    # 2D irregular shapes & voids meshing (R1)
+    "IrregularMesh2DResult",
+    "IrregularMesher2D",
+    "VoidMesher2D",
+    # Mesh controls, 2D quality verification & mesh convergence (R2)
+    "MeshControls",
+    "Mesh2DResult",
+    "Mesh2DQualityReport",
+    "verify_2d_mesh",
+    "MeshRefinementLevel",
+    "QoIConvergenceMetrics",
+    "MeshConvergenceResult",
+    "evaluate_convergence_metrics",
+    "run_mesh_convergence",
     # Cohesive zone & interface splitting
     "CohesiveInsertionResult",
     "CohesiveVerificationReport",

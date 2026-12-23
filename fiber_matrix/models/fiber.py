@@ -53,7 +53,10 @@ class Fiber:
         self.center = self.center + np.array(move_vec)
 
     def fix_overlap_with_neighbors(
-        self, boundaries: List[LinearBoundary], min_space_between_fibers: float
+        self,
+        boundaries: List[LinearBoundary],
+        min_space_between_fibers: float,
+        min_wall_gap: Optional[float] = None,
     ) -> bool:
         """Iteratively resolves overlaps with neighboring fibers.
 
@@ -63,6 +66,9 @@ class Fiber:
             List of RVE boundaries for constraint checking.
         min_space_between_fibers : float
             Minimum allowed distance between fiber surfaces.
+        min_wall_gap : Optional[float], optional
+            Optional minimum surface-to-wall clearance enforced on FINITE and
+            non-midline SYMMETRIC boundaries.
 
         Returns
         -------
@@ -87,7 +93,10 @@ class Fiber:
                 proportion_to_move_this_fiber = nf.radius / sum_radii
                 proportion_to_move_other_fiber = 1.0 - proportion_to_move_this_fiber
                 total_move_back = (
-                    sum_radii + min_space_between_fibers - dist + sum_radii * 1e-3
+                    sum_radii
+                    + min_space_between_fibers
+                    - dist
+                    + max(sum_radii * 1e-3, 1e-5 * max(0.0, float(min_space_between_fibers)))
                 )
 
                 this_nudge = (
@@ -98,16 +107,29 @@ class Fiber:
                 )
 
                 self.move(this_nudge)
-                self.adjust_for_bounds(boundaries)
+                self.adjust_for_bounds(boundaries, min_wall_gap=min_wall_gap)
                 nf.move(other_nudge)
-                nf.adjust_for_bounds(boundaries)
+                nf.adjust_for_bounds(boundaries, min_wall_gap=min_wall_gap)
         return overlap_found
 
-    def adjust_for_bounds(self, boundaries: List[LinearBoundary], eps=5.0e-2):
+    def adjust_for_bounds(
+        self,
+        boundaries: List[LinearBoundary],
+        eps: float = 5.0e-2,
+        min_wall_gap: Optional[float] = None,
+    ):
         """Checks to make sure this fiber does not violate any specified boundaries
         and will move it if necessary.
         """
-        target_dist = (1.0 + eps) * self.radius
+        wall_pad = (
+            eps * self.radius
+            if min_wall_gap is None
+            else max(eps * self.radius, float(min_wall_gap))
+        )
+        target_dist = self.radius + wall_pad
+        eff_eps = (wall_pad / self.radius) if self.radius > 0.0 else eps
+        span_pad = target_dist if min_wall_gap is not None else self.radius
+
         for boundary in boundaries:
             if boundary.type not in (BoundaryType.FINITE, BoundaryType.SYMMETRIC):
                 continue
@@ -119,13 +141,27 @@ class Fiber:
 
             signed_dist = boundary.get_signed_distance(self.center)
             proj = float(np.dot(self.center - boundary.points[0], seg_vec) / seg_len)
-            within_span = -self.radius <= proj <= seg_len + self.radius
+            within_span = -span_pad <= proj <= seg_len + span_pad
 
             if not (
-                boundary.check_collision(self.center, self.radius, eps)
+                boundary.check_collision(self.center, self.radius, eff_eps)
                 or (signed_dist < 0.0 and within_span)
             ):
                 continue
+
+            # For reflex corners on non-convex polygons where closest point is a segment
+            # endpoint (proj outside [0, seg_len]) and signed_dist < 0 while center lies
+            # inside the RVE polygon, push radially away from the closest endpoint.
+            if (proj < 0.0 or proj > seg_len) and len(boundaries) >= 3:
+                closest_pt = boundary._closest_point_to_fiber(self.center)
+                diff_c = self.center - closest_pt
+                dist_c = float(np.linalg.norm(diff_c))
+                if dist_c >= target_dist:
+                    continue
+                if boundary.type == BoundaryType.FINITE and signed_dist < 0.0:
+                    if dist_c > 1e-15:
+                        self.move((target_dist - dist_c) * (diff_c / dist_c))
+                        continue
 
             move_vector = boundary.get_move_vector()
             if boundary.type == BoundaryType.FINITE:
@@ -161,6 +197,7 @@ class PeriodicPrimaryFiber(Fiber):
         self,
         boundaries: List[LinearBoundary],
         max_fiber_radius: Optional[float] = None,
+        extra_margin: float = 0.0,
     ):
         self.ghost_fibers = []
         if self.ignore_ghost_fibers:
@@ -171,15 +208,18 @@ class PeriodicPrimaryFiber(Fiber):
             if max_fiber_radius is not None
             else self.radius
         )
-        search_threshold = 3.0 * ref_radius
+        margin = max(0.0, float(extra_margin))
+        search_threshold = 3.0 * ref_radius + margin
         dedup_tol = max(self.radius * 1e-6, 1e-15)
 
         first_pass = []
+        periodic_vecs = []
         for boundary in boundaries:
             if boundary.type == BoundaryType.PERIODIC and boundary.pair is not None:
                 pvec = boundary.get_periodic_vector()
                 if pvec is None:
                     continue
+                periodic_vecs.append(np.asarray(pvec, dtype=float))
                 if (
                     boundary.get_distance_to_fiber(self.center) < search_threshold
                     or boundary.get_signed_distance(self.center) < 0.0
@@ -203,6 +243,39 @@ class PeriodicPrimaryFiber(Fiber):
                     if b2.get_distance_to_fiber(c1) < search_threshold:
                         candidate_centers.append(c1 + pvec2)
 
+        # If extra_margin exceeds 0.85 * shortest periodic span, also expand multi-ring lattice images
+        if margin > 0.0 and periodic_vecs:
+            periodic_vecs.sort(key=lambda v: float(np.linalg.norm(v)))
+            b1 = periodic_vecs[0]
+            b1_len = float(np.linalg.norm(b1))
+            if b1_len > 1e-15 and search_threshold > 0.85 * b1_len:
+                b2 = None
+                for v in periodic_vecs[1:]:
+                    if abs(float(b1[0] * v[1] - b1[1] * v[0])) > 1e-6 * b1_len * float(
+                        np.linalg.norm(v)
+                    ):
+                        b2 = v
+                        break
+                min_span = (
+                    b1_len
+                    if b2 is None
+                    else min(b1_len, float(np.linalg.norm(b2)))
+                )
+                max_ring = max(1, int(math.ceil(search_threshold / min_span)))
+                if max_ring > 1:
+                    if b2 is None:
+                        for m in range(-max_ring, max_ring + 1):
+                            if m != 0:
+                                candidate_centers.append(self.center + float(m) * b1)
+                    else:
+                        for m in range(-max_ring, max_ring + 1):
+                            for n in range(-max_ring, max_ring + 1):
+                                if m == 0 and n == 0:
+                                    continue
+                                sh = float(m) * b1 + float(n) * b2
+                                if float(np.linalg.norm(sh)) <= search_threshold + min_span:
+                                    candidate_centers.append(self.center + sh)
+
         unique_ghost_centers = []
         for gc in candidate_centers:
             if np.linalg.norm(gc - self.center) <= dedup_tol:
@@ -219,8 +292,13 @@ class PeriodicPrimaryFiber(Fiber):
                 PeriodicGhostFiber(ghost_center, self.radius, self)
             )
 
-    def adjust_for_bounds(self, boundaries: List[LinearBoundary], eps=5.0e-2):
-        super().adjust_for_bounds(boundaries, eps)
+    def adjust_for_bounds(
+        self,
+        boundaries: List[LinearBoundary],
+        eps: float = 5.0e-2,
+        min_wall_gap: Optional[float] = None,
+    ):
+        super().adjust_for_bounds(boundaries, eps, min_wall_gap=min_wall_gap)
         # Wrap primary fiber back into the primary RVE if it drifts completely
         # across a periodic boundary by more than its own radius.
         for _ in range(2):
@@ -255,12 +333,15 @@ class PeriodicPrimaryFiber(Fiber):
         fibers_with_ghosts: List[Fiber],
         fiber_diams_to_search: float,
         max_fiber_radius: Optional[float] = None,
+        extra_margin: float = 0.0,
     ):
         self.neighbors = set()
         self.vec_moved_since_neighbor_update = np.array([0.0, 0.0])
 
         other_max_r = max_fiber_radius if max_fiber_radius is not None else self.radius
-        search_dist = (self.radius + other_max_r) * fiber_diams_to_search
+        search_dist = (
+            self.radius + other_max_r
+        ) * fiber_diams_to_search + max(0.0, float(extra_margin))
         valid_indices = fiber_center_kd_tree.query_ball_point(
             self.center, r=search_dist, p=2
         )
@@ -283,17 +364,21 @@ class PeriodicPrimaryFiber(Fiber):
                 fibers_with_ghosts,
                 fiber_diams_to_search,
                 max_fiber_radius=max_fiber_radius,
+                extra_margin=extra_margin,
             )
 
     def fix_overlap_with_neighbors(
-        self, boundaries: List[LinearBoundary], min_space_between_fibers: float
+        self,
+        boundaries: List[LinearBoundary],
+        min_space_between_fibers: float,
+        min_wall_gap: Optional[float] = None,
     ) -> bool:
         found_overlap = super().fix_overlap_with_neighbors(
-            boundaries, min_space_between_fibers
+            boundaries, min_space_between_fibers, min_wall_gap=min_wall_gap
         )
         for ghost_fib in self.ghost_fibers:
             found_overlap |= ghost_fib.fix_overlap_with_neighbors(
-                boundaries, min_space_between_fibers
+                boundaries, min_space_between_fibers, min_wall_gap=min_wall_gap
             )
         return found_overlap
 
@@ -311,8 +396,15 @@ class PeriodicGhostFiber(Fiber):
     def move_actual(self, move_vec: np.ndarray):
         super().move(move_vec)
 
-    def adjust_for_bounds(self, boundaries: List[LinearBoundary], eps=5.0e-2):
-        self.primary_fiber.adjust_for_bounds(boundaries, eps)
+    def adjust_for_bounds(
+        self,
+        boundaries: List[LinearBoundary],
+        eps: float = 5.0e-2,
+        min_wall_gap: Optional[float] = None,
+    ):
+        self.primary_fiber.adjust_for_bounds(
+            boundaries, eps, min_wall_gap=min_wall_gap
+        )
 
     def update_neighbors(
         self,
@@ -320,12 +412,15 @@ class PeriodicGhostFiber(Fiber):
         fibers_with_ghosts: List[Fiber],
         fiber_diams_to_search: float,
         max_fiber_radius: Optional[float] = None,
+        extra_margin: float = 0.0,
     ):
         self.neighbors = set()
         self.vec_moved_since_neighbor_update = np.array([0.0, 0.0])
 
         other_max_r = max_fiber_radius if max_fiber_radius is not None else self.radius
-        search_dist = (self.radius + other_max_r) * fiber_diams_to_search
+        search_dist = (
+            self.radius + other_max_r
+        ) * fiber_diams_to_search + max(0.0, float(extra_margin))
         valid_indices = fiber_center_kd_tree.query_ball_point(
             self.center, r=search_dist, p=2
         )

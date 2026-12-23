@@ -1,3 +1,6 @@
+from dataclasses import replace as _dc_replace
+import math
+from pathlib import Path
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
@@ -10,6 +13,13 @@ except (ImportError, OSError) as exc:
     gmsh = None
     _gmsh_import_error = exc
 
+from fiber_matrix.meshing.mesh_controls import (
+    Mesh2DResult,
+    MeshControls,
+    apply_mesh_controls_elements_2d,
+    compute_gmsh_2d_surface_metrics,
+    configure_gmsh_sizing_2d,
+)
 from fiber_matrix.models.boundary import LinearBoundary, BoundaryType
 from fiber_matrix.models.coating import CoatingSpec
 from fiber_matrix.models.fiber import Fiber, PeriodicPrimaryFiber
@@ -54,7 +64,8 @@ class GmshMesher:
         coating: Optional[CoatingSpec] = None,
         cohesive_interfaces: Optional[Sequence[Tuple[str, str]]] = None,
         cohesive_group_names: Optional[Dict[Tuple[str, str], str]] = None,
-    ):
+        mesh_controls: Optional[MeshControls] = None,
+    ) -> Mesh2DResult:
         """Creates the mesh using GMSH.
 
         Parameters
@@ -91,16 +102,25 @@ class GmshMesher:
             raise ValueError(
                 f"coating must be a CoatingSpec instance or None, got {type(coating).__name__}."
             )
+        if mesh_controls is not None and not isinstance(mesh_controls, MeshControls):
+            raise ValueError(
+                f"mesh_controls must be a MeshControls instance or None, got {type(mesh_controls).__name__}."
+            )
+        if mesh_controls is not None and cohesive_interfaces:
+            mesh_controls.validate_cohesive_compatibility(
+                has_cohesive_or_cracks=True, dim=2
+            )
 
         gmsh.initialize()
         try:
-            self._build_and_write_mesh(
+            result = self._build_and_write_mesh(
                 fibers=fibers,
                 boundaries=boundaries,
                 mesh_size_factor=mesh_size_factor,
                 visualize_gui=visualize_gui,
                 check_periodicity=check_periodicity,
                 coating=coating,
+                mesh_controls=mesh_controls,
             )
         finally:
             if gmsh.isInitialized():
@@ -109,7 +129,7 @@ class GmshMesher:
         if cohesive_interfaces:
             from fiber_matrix.meshing.cohesive import insert_cohesive_elements
 
-            insert_cohesive_elements(
+            coh_res = insert_cohesive_elements(
                 self.mesh_name + ".msh",
                 cohesive_interfaces,
                 output_msh_path=self.mesh_name + ".msh",
@@ -117,6 +137,17 @@ class GmshMesher:
                 cohesive_group_names=cohesive_group_names,
                 domain=boundaries,
             )
+            existing_pgs = list(result.physical_groups)
+            for cg in coh_res.cohesive_groups:
+                if (2, cg) not in existing_pgs:
+                    existing_pgs.append((2, cg))
+            result = _dc_replace(
+                result,
+                num_nodes=coh_res.num_nodes_after,
+                physical_groups=tuple(existing_pgs),
+            )
+
+        return result
 
     def _build_and_write_mesh(
         self,
@@ -126,7 +157,8 @@ class GmshMesher:
         visualize_gui: bool,
         check_periodicity: bool,
         coating: Optional[CoatingSpec] = None,
-    ):
+        mesh_controls: Optional[MeshControls] = None,
+    ) -> Mesh2DResult:
         gmsh.model.add(self.mesh_name)
 
         # Gather all points for scaling extent
@@ -191,6 +223,17 @@ class GmshMesher:
                     (b, b.points[1] * scale_factor, b.points[0] * scale_factor)
                 )
                 current_end = b.points[0] * scale_factor
+
+        # Ensure counter-clockwise orientation so the 2D OCC plane surface has +z normal
+        signed_scaled_area = 0.5 * sum(
+            float(st[0] * en[1] - en[0] * st[1]) for _, st, en in ordered_chain
+        )
+        if signed_scaled_area < 0.0:
+            ordered_chain = [
+                (b, en, st) for b, st, en in reversed(ordered_chain)
+            ]
+            signed_scaled_area = -signed_scaled_area
+        rve_area = float(signed_scaled_area) / (scale_factor * scale_factor)
 
         # Create GMSH Lines
         occ_line_tags = []
@@ -458,7 +501,55 @@ class GmshMesher:
                 p_inter = gmsh.model.addPhysicalGroup(2, uniq_tags)
                 gmsh.model.setPhysicalName(2, p_inter, gname)
 
-        if coating is not None and all_interphase_tags:
+        if mesh_controls is not None:
+            eff_base_h = (
+                float(mesh_size_factor)
+                if mesh_size_factor
+                else max(rve_extent / 16.0, 1e-12)
+            )
+            coat_curves: Optional[List[int]] = None
+            coat_h: Optional[float] = None
+            coat_dmin = 0.0
+            coat_dmax: Optional[float] = None
+            if coating is not None and all_interphase_tags:
+                coat_curves = sorted(
+                    {
+                        abs(int(t))
+                        for d, t in gmsh.model.getBoundary(
+                            [(2, tag) for tag in all_interphase_tags],
+                            combined=False,
+                            oriented=False,
+                            recursive=False,
+                        )
+                        if d == 1
+                    }
+                )
+                min_t = coating.min_layer_thickness
+                total_t = coating.total_thickness
+                avg_r = float(np.mean([f.radius for f in fibers])) if fibers else min_t
+                coat_h = min_t / float(max(coating.radial_elements, 1))
+                coat_dmin = 0.5 * min_t
+                coat_dmax = max(4.0 * total_t, 0.5 * avg_r)
+
+            ext_curves = sorted({t for tlist in boundary_line_map.values() for t in tlist})
+            configure_gmsh_sizing_2d(
+                mesh_controls,
+                base_size=eff_base_h,
+                rve_extent=rve_extent,
+                boundaries=boundaries,
+                exterior_curves=ext_curves,
+                coating_curves=coat_curves,
+                coating_size=coat_h,
+                coating_dist_min=coat_dmin,
+                coating_dist_max=coat_dmax,
+            )
+            apply_mesh_controls_elements_2d(
+                mesh_controls,
+                rve_extent=rve_extent,
+                boundaries=boundaries,
+                boundary_line_map=boundary_line_map,
+            )
+        elif coating is not None and all_interphase_tags:
             interphase_curves = sorted(
                 {
                     abs(int(t))
@@ -503,22 +594,123 @@ class GmshMesher:
                 gmsh.option.setNumber("Mesh.MeshSizeMax", eff_mat_size)
             elif mesh_size_factor:
                 gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
-        elif mesh_size_factor:
-            gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
-
-        gmsh.model.mesh.generate(2)
+            gmsh.model.mesh.generate(2)
+        else:
+            if mesh_size_factor:
+                gmsh.model.mesh.setSize(gmsh.model.getEntities(0), mesh_size_factor)
+            gmsh.model.mesh.generate(2)
 
         if visualize_gui:
             gmsh.fltk.run()
 
-        gmsh.write(self.mesh_name + ".msh")
-        gmsh.write(self.mesh_name + ".vtk")
+        msh_path = self.mesh_name + ".msh"
+        vtk_path = self.mesh_name + ".vtk"
+        parent_dir = Path(msh_path).parent
+        if str(parent_dir) not in ("", "."):
+            parent_dir.mkdir(parents=True, exist_ok=True)
+        gmsh.option.setNumber("Mesh.Binary", 0)
+        gmsh.write(msh_path)
+        gmsh.write(vtk_path)
+
+        periodicity_tol = max(rve_extent * 1e-5, 1e-12)
+        periodic_discs: Dict[str, float] = {}
+        periodicity_passed = True
+        has_periodic_pairs = False
+        for b in boundaries:
+            if b.type == BoundaryType.PERIODIC and b.pair is not None:
+                if hasattr(b, "index") and b.index < b.pair.index:
+                    has_periodic_pairs = True
+                    label = f"b{b.index}_b{b.pair.index}"
+                    s_tags = boundary_line_map[b]
+                    p_tags = boundary_line_map[b.pair]
+                    if not s_tags or not p_tags:
+                        periodic_discs[label] = math.inf
+                        periodicity_passed = False
+                        continue
+                    trans = 0.5 * (b.points[0] + b.points[1]) - 0.5 * (
+                        b.pair.points[0] + b.pair.points[1]
+                    )
+                    s_map: Dict[int, np.ndarray] = {}
+                    for t in s_tags:
+                        nts, cos, _ = gmsh.model.mesh.getNodes(1, t, includeBoundary=True)
+                        pts = np.asarray(cos, dtype=np.float64).reshape(-1, 3)[:, :2]
+                        for idx, nt in enumerate(nts):
+                            s_map[int(nt)] = pts[idx]
+                    p_map: Dict[int, np.ndarray] = {}
+                    for t in p_tags:
+                        nts, cos, _ = gmsh.model.mesh.getNodes(1, t, includeBoundary=True)
+                        pts = np.asarray(cos, dtype=np.float64).reshape(-1, 3)[:, :2]
+                        for idx, nt in enumerate(nts):
+                            p_map[int(nt)] = pts[idx]
+                    if not s_map or not p_map:
+                        periodic_discs[label] = math.inf
+                        periodicity_passed = False
+                        continue
+                    s_pts = np.asarray(list(s_map.values()), dtype=np.float64)
+                    p_pts = np.asarray(list(p_map.values()), dtype=np.float64)
+                    d_fwd, _ = KDTree(s_pts).query(p_pts + trans[np.newaxis, :], k=1)
+                    d_bwd, _ = KDTree(p_pts).query(s_pts - trans[np.newaxis, :], k=1)
+                    disc = max(float(np.max(d_fwd)), float(np.max(d_bwd)))
+                    periodic_discs[label] = disc
+                    if len(s_pts) != len(p_pts) or disc > periodicity_tol:
+                        periodicity_passed = False
 
         if check_periodicity:
-            periodicity_tol = max(rve_extent * 1e-6, 1e-15)
-            self._check_periodicity(
-                boundaries, boundary_line_map, periodicity_tol
+            strict_tol = (
+                max(rve_extent * 1e-5, 1e-12)
+                if mesh_controls is not None
+                else max(rve_extent * 1e-6, 1e-15)
             )
+            self._check_periodicity(
+                boundaries, boundary_line_map, strict_tol
+            )
+
+        phase_map: Dict[str, List[int]] = {
+            "Matrix": list(final_matrix_tags),
+            "Fibers": list(final_fiber_tags),
+        }
+        for gname, gtags in interphase_group_tags.items():
+            uniq_g = sorted(set(gtags))
+            if uniq_g:
+                phase_map[gname] = uniq_g
+
+        metrics = compute_gmsh_2d_surface_metrics(phase_map)
+        p_areas = metrics["phase_areas"]
+        mat_area = float(p_areas.get("Matrix", 0.0))
+        fib_area = float(p_areas.get("Fibers", 0.0))
+        inter_area = float(
+            sum(v for k, v in p_areas.items() if k not in ("Matrix", "Fibers"))
+        )
+        tot_area = mat_area + fib_area + inter_area
+        af = fib_area / rve_area if rve_area > 0.0 else 0.0
+        physical_groups = tuple(
+            (int(dim), gmsh.model.getPhysicalName(dim, tag))
+            for dim, tag in gmsh.model.getPhysicalGroups()
+        )
+
+        return Mesh2DResult(
+            msh_path=msh_path,
+            vtk_path=vtk_path,
+            num_nodes=int(metrics["num_nodes"]),
+            num_elements=int(metrics["num_elements"]),
+            element_order=int(metrics["element_order"]),
+            element_types=tuple(metrics["element_types"]),
+            element_type_counts=dict(metrics["element_type_counts"]),
+            matrix_area=mat_area,
+            fiber_area=fib_area,
+            interphase_area=inter_area,
+            total_area=tot_area,
+            rve_area=rve_area,
+            area_fraction=af,
+            min_element_area=float(metrics["min_element_area"]),
+            min_jacobian=float(metrics["min_jacobian"]),
+            max_jacobian=float(metrics["max_jacobian"]),
+            inverted_element_count=int(metrics["inverted_element_count"]),
+            physical_groups=physical_groups,
+            periodicity_checked=bool(check_periodicity and has_periodic_pairs),
+            periodicity_passed=periodicity_passed,
+            periodic_max_discrepancies=periodic_discs,
+        )
 
     def _is_inside_fiber(self, point_3d, fiber):
         """Checks if a point lies strictly inside a fiber (excluding boundary).
